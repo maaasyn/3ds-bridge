@@ -2,6 +2,10 @@
 description = "Capture firmware serial logs to logs/latest.log"
 run = "./tools/log.sh"
 
+[tasks.log-stop]
+description = "Stop the background log capture"
+run = "./tools/log.sh --stop"
+
 [tasks.log-follow]
 description = "Capture and tail logs/latest.log"
 run = "./tools/log.sh --follow"
