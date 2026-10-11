@@ -1,4 +1,9 @@
-# Upstream research — 2026-10-11
+# Upstream research
+
+Two parts: the protocol and dependency work done before any hardware existed
+(the first session), and the controller findings that only measurement could
+produce (later). Where this document originally recorded guesses that hardware
+testing disproved, the correction is stated rather than deleted.
 
 ## Protocol
 
@@ -38,12 +43,11 @@ and [wireless control](https://github.com/LumaTeam/Luma3DS/blob/master/sysmodule
 | esp-hal | 1.0.0 | [Versioned HAL docs](https://docs.espressif.com/projects/rust/esp-hal/1.0.0/esp32c3/esp_hal/index.html) |
 | esp-radio | 0.17.0 | [Manifest](https://docs.rs/crate/esp-radio/0.17.0/source/Cargo.toml): esp-hal 1.0, bt-hci 0.6, net-driver 0.2, RTOS driver 0.2 |
 | esp-rtos | 0.2.0 | [Manifest](https://docs.rs/crate/esp-rtos/0.2.0/source/Cargo.toml.orig): HAL 1.0, executor 0.9, RTOS driver 0.2 |
-| TrouBLE | 0.5.0 | Installed esp-generate 1.2.0 combined Wi-Fi/BLE template pairs this with esp-radio 0.17.0 and bt-hci 0.6.0; not yet resolved or compiled locally |
+| TrouBLE | 0.5.0 | Resolved, compiled and **run on hardware**; vendored under `vendor/trouble-host` with three documented extensions |
 
-This confirms matching declared versions at the important interfaces. It is **not
-a successful dependency resolution, compilation, or runtime compatibility test**.
-TrouBLE is optional under `coex-check` until its adapter can be implemented from
-verified source. A compiled unused dependency is not a functioning BLE host.
+This table originally ended with the caveat "not yet resolved or compiled
+locally". That is no longer true: the stack builds, flashes, and runs. The
+remaining uncertainty is behavioural, not structural.
 
 The current Git branches were also inspected: [esp-hal](https://github.com/esp-rs/esp-hal)
 and [TrouBLE](https://github.com/embassy-rs/trouble). At inspection their radio/host
@@ -61,7 +65,46 @@ using released crates would not verify compatibility.
 - [BLE connector](https://docs.espressif.com/projects/rust/esp-radio/0.17.0/esp32c3/esp_radio/ble/controller/struct.BleConnector.html): `new(&controller, BT, config)` and bt-hci Transport implementation. This is not itself a BLE host.
 - [Upstream AP example](https://github.com/esp-rs/esp-hal/blob/main/examples/wifi/embassy_access_point/src/main.rs): demonstrates DHCP feasibility via edge-dhcp; its newer radio API was not copied into the pinned source.
 
+## What hardware changed
+
+The "what remains blocked" section below was written before any board was
+flashed. Three of its open questions are now settled by measurement, and its
+main open question was answered in the direction it suspected.
+
+**Descriptor discovery did need a Rust-only TrouBLE extension**, as suspected.
+Upstream selecting by UUID is insufficient: this controller exposes several
+`0x2A4D` Report characteristics, and the input one can only be identified by
+reading its Report Reference descriptor. Implemented in
+`vendor/trouble-host` and documented in its `BRIDGE-PATCH.md`.
+
+**Reference implementation.** `wallem89/esp-xbox-controller-rs` was built and
+flashed for comparison. It selected the identical handles (input 30, CCCD 31,
+output 34). When it also received zero notifications, the fault was below our
+code. Two independent implementations failing identically was the evidence that
+settled the question.
+
+**bt-hci needed a real fix, not a version bump.** The controller's LE Connection
+Parameter Update request panicked `bt-hci 0.6.0`: it issues `LeConnUpdate` with
+a zero-length buffer while the ESP32-C3 returns 2 bytes. Under `panic = "abort"`
+this kills the board. Vendored and patched; see `vendor/bt-hci/BRIDGE-PATCH.md`.
+
+**Two causes of silence, neither in software.** The XIAO external antenna is
+separate and mandatory: without it the radio sits at -90 to -102 dBm versus
+-29 dBm with it. And controller firmware `5.13.3143.0` advertises BLE HID,
+completes pairing and serves GATT, but never sends an input notification.
+Update it with Xbox Accessories on Windows or a console.
+
+**A claim from an external analysis that was wrong.** A recommendation to
+shorten the BLE supervision timeout would have reduced link tolerance and made
+the periodic disconnects worse. It was not applied. Recommendations should be
+checked against logs rather than taken on authority.
+
 ## What remains blocked
+
+The original text, retained because the reasoning still applies and the
+question has since been answered on hardware:
+
+
 
 No evidence was found that the overall bare-metal architecture is impossible:
 esp-radio exposes ESP32-C3 Wi-Fi/BLE/coex features; TrouBLE advertises a central

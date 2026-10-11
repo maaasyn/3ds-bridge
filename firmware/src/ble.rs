@@ -214,7 +214,15 @@ async fn events(stack: &BleStack<'_>, connection: &Connection<'_, DefaultPacketP
                     supervision_timeout,
                     ..Default::default()
                 };
-                if let Err(e) = connection.accept_connection_params(stack, &params).await {
+                // The controller asks to change connection parameters shortly after
+                // pairing. On the ESP32-C3 that request is answered over L2CAP,
+                // because LeConnUpdate is rejected with `Command Disallowed`.
+                // Answering matters: an unanswered request makes the controller
+                // drop the link about a minute later.
+                if let Err(e) = connection
+                    .accept_connection_params_or_l2cap(stack, &params)
+                    .await
+                {
                     log::warn!("connection parameters {:?}", e);
                 }
             }

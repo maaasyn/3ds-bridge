@@ -12,6 +12,28 @@ esp-rtos/Embassy and TrouBLE.
 The combined firmware compiles and links for `riscv32imc-unknown-none-elf` and
 has been flashed to an XIAO ESP32-C3 that boots to the AP and BLE scanner.
 
+## Daily commands
+
+[mise](https://mise.jdx.dev) drives the common tasks. Run `mise tasks` to list
+them.
+
+| Command | Does |
+|---|---|
+| `mise run build` | Build the firmware (release, locked, offline) |
+| `mise run flash` | Build, then flash to the board |
+| `mise run log` | Capture serial output to `logs/latest.log` |
+| `mise run log-follow` | Capture and stream to the terminal at once |
+| `mise run log-clear` | Start a fresh `logs/latest.log` |
+| `mise run test` | fmt check, clippy with `-D warnings`, and the test suite |
+
+The log path is always `logs/latest.log`, so `tail -f logs/latest.log` keeps
+working across sessions. Each run appends a timestamped session header rather
+than truncating. Override the port with `PORT=/dev/cu.usbmodemXXXX mise run log`;
+the script tells you the right value if the device is missing.
+
+`log` and `log-follow` need `pyserial` (`python3 -m pip install --user pyserial`)
+and reset the board, so the capture starts at boot.
+
 ## Build and flash
 
 ```sh
@@ -43,8 +65,8 @@ then delivers **no input at all**. Check these before debugging software.
    (connect over USB) or an Xbox console; there is no Mac path.
 
 `espflash monitor` needs a real terminal and fails with `Failed to initialize
-input reader` when piped. To capture logs non-interactively, read the port
-directly and toggle DTR/RTS to reset (pyserial works).
+input reader` when piped, which is why `mise run log` exists: it reads the port
+directly and toggles DTR/RTS to reset the board.
 
 Until a client has associated with the AP, the periodic log reads
 `UDP queued=1, queue errors/timeouts=N` with N growing. That is expected:

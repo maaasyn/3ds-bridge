@@ -576,6 +576,50 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
         }
     }
 
+    /// Respond to a connection parameter update request, falling back to the
+    /// L2CAP signaling channel when the controller rejects `LeConnUpdate`.
+    ///
+    /// The ESP32-C3 controller answers `LeConnUpdate` with `Command Disallowed`
+    /// on some firmware builds. Upstream treats that as a hard failure and
+    /// returns before the peer has been answered, so the controller never
+    /// receives a response to its request and eventually drops the link
+    /// (`Remote User Terminated Connection`). A peripheral never has to reply
+    /// with `LeConnUpdate` for this request anyway; replying over L2CAP
+    /// signalling is the portable path and is accepted by every controller.
+    ///
+    /// Returns `Ok` if either path succeeded so the caller does not treat a
+    /// recovered request as a session failure.
+    #[cfg(feature = "connection-params-update")]
+    pub async fn accept_connection_params_or_l2cap<T>(
+        &self,
+        stack: &Stack<'_, T, P>,
+        params: &ConnectParams,
+    ) -> Result<(), BleHostError<T::Error>>
+    where
+        T: ControllerCmdAsync<LeConnUpdate>
+            + ControllerCmdSync<LeReadLocalSupportedFeatures>
+            + ControllerCmdAsync<LeRemoteConnectionParameterRequestReply>
+            + ControllerCmdAsync<LeRemoteConnectionParameterRequestNegativeReply>,
+    {
+        match self.accept_connection_params(stack, params).await {
+            Ok(()) => Ok(()),
+            Err(BleHostError::BleHost(crate::Error::Disconnected)) => {
+                Err(BleHostError::BleHost(crate::Error::Disconnected))
+            }
+            Err(e) => {
+                // `accept_connection_params` may already have replied via the
+                // HCI request procedure. Answering again over L2CAP is safe and
+                // idempotent from the peripheral's point of view, and it covers
+                // the case where the earlier attempt bailed out before replying.
+                warn!("LeConnUpdate rejected ({e:?}); answering over L2CAP instead");
+                let handle = self.handle();
+                let param = ConnParamUpdateRes { result: 0 };
+                stack.host.send_conn_param_update_res(handle, &param).await?;
+                Ok(())
+            }
+        }
+    }
+
     /// Transform BLE connection into a `GattConnection`
     #[cfg(feature = "gatt")]
     pub fn with_attribute_server<

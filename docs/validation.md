@@ -13,7 +13,7 @@ Controller: Xbox Wireless Controller, Model 1914, `14:CB:65:B5:9F:03`.
 | Firmware `cargo fmt --all --check` | Passed |
 | Root `cargo clippy --offline --all-targets -- -D warnings` | Passed |
 | Firmware `cargo clippy --locked --all-targets` | Passed, no warnings |
-| Root `cargo test --offline` | 17 passed |
+| Root `cargo test --offline` | 19 passed |
 | Firmware `cargo build --release --locked --offline` from `cargo clean` | Passed, 32 s |
 | Firmware `--no-default-features --features simulate` build | Passed |
 | `espflash board-info` | ESP32-C3 rev v0.4, 4 MB, Wi-Fi + BLE |
@@ -95,7 +95,7 @@ Decoded from the live Report Map (283 bytes):
 | C-stick Z / Rz | `0x32` / `0x35` | 2 × 16-bit signed, bits 32–63 |
 | Brake (LT analog) | Simulation `0xC5` | 10-bit, 0..1023, bits 64–79 |
 | Throttle (RT analog) | Simulation `0xC4` | 10-bit, 0..1023, bits 80–95 |
-| Hat | Generic Desktop `0x39` | 4-bit, null state 7, bits 96–103 |
+| Hat | Generic Desktop `0x39` | 4-bit, null state 0, bits 96–99 |
 | Buttons | Button page, usages 1–15 | 15 × 1-bit, bits 104–118 |
 | Consumer | Consumer `0xB2` `0x00` | 1-bit, bit 120 |
 
@@ -107,22 +107,57 @@ controller, which is what confirmed our GATT discovery was correct.
 four magnitude bytes set. A partial mask (`0x03`, triggers zeroed) is accepted
 by the characteristic and returns `Ok` but produces **no vibration at all**.
 
+### Button usage order
+
+This controller does **not** follow the conventional HID order. Usages 3, 6, 9
+and 10 are unassigned, which shifts every later button. The first alpha shipped a
+table assuming `1 B, 2 A, 3 Y, 4 X, 5 L`, so the Y button (usage 5) rendered as
+`L` — visible in the log as `raw=0x0010 -> L`. The verified order is:
+
+| Usage | Bit | Controller | 3DS |
+|---|---|---|---|
+| 1 | 104 | A | A |
+| 2 | 105 | B | B |
+| 4 | 107 | X | X |
+| 5 | 108 | Y | Y |
+| 7 | 110 | LB (L1) | L |
+| 8 | 111 | RB (R1) | R |
+| 11 | 114 | View | SELECT |
+| 12 | 115 | Menu | START |
+| 13 | 116 | Guide | — |
+| 14 | 117 | LSB click | — |
+| 15 | 118 | RSB click | — |
+
+Confirmed two ways: by decoding the device's own 283-byte Report Map, and
+against the independent `esp-xbox-controller-rs` decoder, which agrees byte for
+byte. The map is now a test fixture, so this cannot silently regress.
+
+### Analog triggers
+
+LT/RT are **not** on the Button page. They arrive on the Simulation page as
+10-bit axes (Brake `0xC5`, Throttle `0xC4`) and are thresholded at 25% of full
+scale into ZL/ZR. L1/R1 are the digital bumper buttons and map to L/R.
+
+Two separate defects made triggers do nothing:
+
+1. The parser only retained fields on the Button and Generic Desktop pages and
+   **silently discarded** the Simulation page, so no trigger field ever reached
+   the decoder.
+2. The unipolar 0..1023 axis must not go through `normalize()`, which is built
+   for signed bipolar sticks: it rebases to centre at 0 and applies a dead zone,
+   mapping a resting trigger to the opposite extreme so only a full press
+   registered.
+
 ## Open issues
 
-1. **Button mapping is wrong and unverified.** `BUTTONS` in `core/src/hid.rs`
-   assumes the conventional HID usage order. This controller does not follow it:
-   pressing its top-left button (Xbox Y, Nintendo X position) sets usage 5,
-   which `BUTTONS` renders as `L`. `ReportMap::raw_buttons` now logs the
-   untranslated bits next to the decoded names so the real layout can be read
-   off the device instead of assumed. Menu/View produce no output at all.
-2. **The session drops periodically.** Repeated `Remote User Terminated
-   Connection` — the controller ends the link, then the bridge reconnects. The
-   MCU does not reboot. Reconnection replays the connect buzz, which reads as a
-   restart from the outside.
-3. **Triggers are digital only.** `LT`/`RT` reach `ZL`/`ZR` via the Button-page
-   bits. The analog Simulation-page values are ignored by the parser, so
-   trigger response is all-or-nothing. The 3DS has no analog shoulder buttons,
-   so this may not matter.
+1. **Periodic disconnects — fix applied, awaiting hardware confirmation.** The
+   controller sends an LE Connection Parameter Update request shortly after
+   pairing; the ESP32-C3 answers `LeConnUpdate` with `Command Disallowed`, and
+   upstream trouble-host returned before replying at all. An unanswered request
+   makes the controller drop the link about a minute later — 18 consecutive
+   failures were logged, matching the observed symptom. Patched in
+   `vendor/trouble-host` to fall back to replying over L2CAP signalling, which
+   every controller accepts. Not yet re-tested on the board.
 4. **The AP has never had a client associate**, so the UDP transmit path has not
    been observed draining. `queued=1` with a rising timeout count is the expected
    result while nothing is on the subnet: `embassy_net` cannot resolve

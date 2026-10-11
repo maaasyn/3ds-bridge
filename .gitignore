@@ -1,5 +1,12 @@
+# Build artifacts
 /target/
 /firmware/target/
-.DS_Store
 
+# Serial captures from `mise run log`. The path is fixed; the contents are
+# per-session diagnostics, not source.
+/logs/
+
+# Original flash backup of the board (4 MB binary).
 /hardware/*.bin
+
+.DS_Store

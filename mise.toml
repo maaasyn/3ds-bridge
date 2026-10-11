@@ -1,0 +1,31 @@
+[tasks.log]
+description = "Capture firmware serial logs to logs/latest.log"
+run = "./tools/log.sh"
+
+[tasks.log-follow]
+description = "Capture and tail logs/latest.log"
+run = "./tools/log.sh --follow"
+
+[tasks.log-clear]
+description = "Start a fresh logs/latest.log"
+run = "./tools/log.sh --clear"
+
+[tasks.build]
+description = "Build the firmware in release mode"
+run = "cargo +stable build --release --locked --offline --manifest-path firmware/Cargo.toml"
+
+[tasks.flash]
+description = "Flash the firmware to the board"
+run = "cargo +stable build --release --locked --offline --manifest-path firmware/Cargo.toml && espflash flash --port ${PORT:-/dev/cu.usbmodem1101} firmware/target/riscv32imc-unknown-none-elf/release/three-ds-bridge"
+
+[tasks.test]
+description = "Run the host test suite and lints"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --offline --all-targets -- -D warnings",
+  "cargo test --offline",
+]
+
+[tasks.clean]
+description = "Remove build artifacts"
+run = "cargo clean --manifest-path firmware/Cargo.toml && cargo clean"
