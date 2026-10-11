@@ -1,0 +1,491 @@
+//! Bounded HID short-item parser for one gamepad input report (HOGP payloads have
+//! no leading report ID). Arrays, relative controls and multiple input IDs are
+//! rejected. Unknown vendor fields are skipped while preserving bit offsets.
+use crate::protocol::{Input, button};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    Unsupported,
+    Capacity,
+    InvalidRange,
+    NotGamepad,
+    ShortReport,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Globals {
+    page: u32,
+    min: i32,
+    max: i32,
+    size: u32,
+    count: u32,
+    id: u8,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Field {
+    bit: u16,
+    size: u8,
+    page: u16,
+    usage: u16,
+    min: i32,
+    max: i32,
+}
+
+#[derive(Debug)]
+pub struct ReportMap {
+    fields: [Field; 48],
+    count: usize,
+    bits: u16,
+    pub report_id: u8,
+}
+
+/// Mapping is by HID button usage number, not by printed controller labels.
+/// Default: 1 B, 2 A, 3 Y, 4 X, 5 L, 6 R, 7 ZL, 8 ZR, 9 Select, 10 Start.
+pub const BUTTONS: [u16; 16] = [
+    button::B,
+    button::A,
+    button::Y,
+    button::X,
+    button::L,
+    button::R,
+    button::ZL,
+    button::ZR,
+    button::SELECT,
+    button::START,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+impl ReportMap {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let mut out = Self {
+            fields: [Field::default(); 48],
+            count: 0,
+            bits: 0,
+            report_id: 0,
+        };
+        let mut g = Globals::default();
+        let mut saved = [g; 4];
+        let mut sp = 0;
+        let mut usages = [0u32; 48];
+        let mut nusage = 0;
+        let mut usage_min = None;
+        let mut usage_max = None;
+        let mut cursor = 0;
+        let mut depth = 0usize;
+        let mut gamepad_depth = None;
+        let mut saw_gamepad = false;
+        let mut input_id = None;
+        while cursor < bytes.len() {
+            let prefix = bytes[cursor];
+            cursor += 1;
+            if prefix == 0xfe {
+                return Err(Error::Unsupported);
+            }
+            let n = match prefix & 3 {
+                3 => 4,
+                v => v as usize,
+            };
+            let data = bytes.get(cursor..cursor + n).ok_or(Error::Truncated)?;
+            cursor += n;
+            let mut raw = 0u32;
+            for (i, b) in data.iter().enumerate() {
+                raw |= u32::from(*b) << (i * 8);
+            }
+            let signed = if n == 0 {
+                0
+            } else {
+                ((raw << (32 - n * 8)) as i32) >> (32 - n * 8)
+            };
+            let kind = (prefix >> 2) & 3;
+            let tag = prefix >> 4;
+            match (kind, tag) {
+                (1, 0) => g.page = raw,
+                (1, 1) => g.min = signed,
+                (1, 2) => {
+                    g.max = if g.min < 0 {
+                        signed
+                    } else {
+                        i32::try_from(raw).map_err(|_| Error::InvalidRange)?
+                    }
+                }
+                (1, 7) => g.size = raw,
+                (1, 8) => {
+                    if raw == 0 || raw > 255 {
+                        return Err(Error::Unsupported);
+                    }
+                    g.id = raw as u8;
+                }
+                (1, 9) => g.count = raw,
+                (1, 10) => {
+                    *saved.get_mut(sp).ok_or(Error::Capacity)? = g;
+                    sp += 1;
+                }
+                (1, 11) => {
+                    sp = sp.checked_sub(1).ok_or(Error::Truncated)?;
+                    g = saved[sp];
+                }
+                (2, 0) => {
+                    *usages.get_mut(nusage).ok_or(Error::Capacity)? =
+                        if n == 4 { raw } else { (g.page << 16) | raw };
+                    nusage += 1;
+                }
+                (2, 1) => usage_min = Some(if n == 4 { raw } else { (g.page << 16) | raw }),
+                (2, 2) => usage_max = Some(if n == 4 { raw } else { (g.page << 16) | raw }),
+                (2, 10) => return Err(Error::Unsupported), // Delimiter sets.
+                (0, 10) => {
+                    depth += 1;
+                    if raw == 1 && nusage > 0 && matches!(usages[0], 0x10004 | 0x10005) {
+                        if saw_gamepad {
+                            return Err(Error::Unsupported);
+                        }
+                        gamepad_depth = Some(depth);
+                        saw_gamepad = true;
+                    }
+                }
+                (0, 12) => {
+                    if gamepad_depth == Some(depth) {
+                        gamepad_depth = None;
+                    }
+                    depth = depth.checked_sub(1).ok_or(Error::Truncated)?;
+                }
+                (0, 8) => {
+                    if input_id.is_some_and(|id| id != g.id) {
+                        return Err(Error::Unsupported);
+                    }
+                    input_id = Some(g.id);
+                    out.report_id = g.id;
+                    if g.size == 0 || g.size > 32 || g.count > 512 {
+                        return Err(Error::Capacity);
+                    }
+                    let end = u32::from(out.bits)
+                        .checked_add(g.size * g.count)
+                        .ok_or(Error::Capacity)?;
+                    if end > 512 {
+                        return Err(Error::Capacity);
+                    }
+                    if raw & 1 == 0 && gamepad_depth.is_some() {
+                        if raw & 6 != 2 {
+                            return Err(Error::Unsupported);
+                        } // Absolute variable only.
+                        for i in 0..g.count as usize {
+                            let usage = if let Some(usage) = usages[..nusage].get(i) {
+                                *usage
+                            } else if let (Some(lo), Some(hi)) = (usage_min, usage_max) {
+                                let v = lo.checked_add(i as u32).ok_or(Error::Capacity)?;
+                                if v > hi {
+                                    return Err(Error::Unsupported);
+                                }
+                                v
+                            } else {
+                                return Err(Error::Unsupported);
+                            };
+                            let page = (usage >> 16) as u16;
+                            let usage = usage as u16;
+                            if page == 9
+                                || (page == 1 && matches!(usage,0x30..=0x35|0x39|0x90..=0x93))
+                            {
+                                if g.min >= g.max || g.size > 16 {
+                                    return Err(Error::InvalidRange);
+                                }
+                                *out.fields.get_mut(out.count).ok_or(Error::Capacity)? = Field {
+                                    bit: out.bits + i as u16 * g.size as u16,
+                                    size: g.size as u8,
+                                    page,
+                                    usage,
+                                    min: g.min,
+                                    max: g.max,
+                                };
+                                out.count += 1;
+                            }
+                        }
+                    }
+                    out.bits = end as u16;
+                }
+                _ => {}
+            }
+            if kind == 0 {
+                nusage = 0;
+                usage_min = None;
+                usage_max = None;
+            }
+        }
+        if depth != 0 || sp != 0 {
+            return Err(Error::Truncated);
+        }
+        if !saw_gamepad || out.count == 0 {
+            return Err(Error::NotGamepad);
+        }
+        // Require both sticks and buttons for this initial profile. Accept either
+        // X/Y + Rx/Ry or X/Y + Z/Rz as the two-stick convention.
+        let has = |usage| {
+            out.fields[..out.count]
+                .iter()
+                .any(|f| f.page == 1 && f.usage == usage)
+        };
+        if !(has(0x30) && has(0x31) && ((has(0x33) && has(0x34)) || (has(0x32) && has(0x35)))) {
+            return Err(Error::Unsupported);
+        }
+        Ok(out)
+    }
+
+    pub fn report_len(&self) -> usize {
+        usize::from(self.bits).div_ceil(8)
+    }
+
+    /// Raw Button-page bits, indexed by `(usage - 1)`.
+    ///
+    /// This is the untranslated signal the device actually sent. Logging it
+    /// alongside [`Self::decode`] lets the physical button layout be observed
+    /// rather than assumed, since HID usage numbering is not standardised
+    /// across controllers.
+    pub fn raw_buttons(&self, payload: &[u8]) -> u16 {
+        let mut mask = 0u16;
+        for f in &self.fields[..self.count] {
+            if f.page != 9 || f.size != 1 || !(1..=16).contains(&f.usage) {
+                continue;
+            }
+            let byte = usize::from(f.bit) / 8;
+            let shift = usize::from(f.bit) % 8;
+            if let Some(&byte_value) = payload.get(byte) {
+                let bit = (byte_value >> shift) & 1;
+                mask |= u16::from(bit) << (f.usage - 1);
+            }
+        }
+        mask
+    }
+
+    pub fn decode(&self, payload: &[u8]) -> Result<Input, Error> {
+        // Under HOGP a Report characteristic carrying a Report Reference
+        // descriptor prepends the Report ID to notification values, but not to
+        // the value returned by a Read Request. The same parser therefore sees
+        // both shapes, so accept the ID-prefixed form and verify the ID matches
+        // the one this map selected.
+        let payload = match payload.len() {
+            n if n == self.report_len() => payload,
+            n if n == self.report_len() + 1 && payload[0] == self.report_id => &payload[1..],
+            _ => return Err(Error::ShortReport),
+        };
+        let mut out = Input::NEUTRAL;
+        let rx_ry = self.fields[..self.count]
+            .iter()
+            .any(|f| f.page == 1 && f.usage == 0x33)
+            && self.fields[..self.count]
+                .iter()
+                .any(|f| f.page == 1 && f.usage == 0x34);
+        for f in &self.fields[..self.count] {
+            let mut raw = 0u32;
+            for b in 0..u16::from(f.size) {
+                let bit = usize::from(f.bit + b);
+                raw |= u32::from((payload[bit / 8] >> (bit % 8)) & 1) << b;
+            }
+            let value = if f.min < 0 {
+                ((raw << (32 - f.size)) as i32) >> (32 - f.size)
+            } else {
+                raw as i32
+            };
+            if f.page == 9 {
+                if value != 0 && (1..=16).contains(&f.usage) {
+                    out.buttons |= BUTTONS[usize::from(f.usage - 1)];
+                }
+                continue;
+            }
+            let axis = normalize(value, f.min, f.max);
+            match f.usage {
+                0x30 => out.circle[0] = axis,
+                0x31 => out.circle[1] = -axis,
+                0x33 if rx_ry => out.cstick[0] = axis,
+                0x34 if rx_ry => out.cstick[1] = -axis,
+                0x32 if !rx_ry => out.cstick[0] = axis,
+                0x35 if !rx_ry => out.cstick[1] = -axis,
+                0x39 => {
+                    const HATS: [u16; 8] = [
+                        button::UP,
+                        button::UP | button::RIGHT,
+                        button::RIGHT,
+                        button::RIGHT | button::DOWN,
+                        button::DOWN,
+                        button::DOWN | button::LEFT,
+                        button::LEFT,
+                        button::LEFT | button::UP,
+                    ];
+                    if value >= f.min && value <= f.max && f.max - f.min == 7 {
+                        out.buttons |= HATS[(value - f.min) as usize];
+                    }
+                }
+                0x90 if value != 0 => out.buttons |= button::UP,
+                0x91 if value != 0 => out.buttons |= button::DOWN,
+                0x92 if value != 0 => out.buttons |= button::RIGHT,
+                0x93 if value != 0 => out.buttons |= button::LEFT,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn normalize(value: i32, min: i32, max: i32) -> i16 {
+    let span = i64::from(max) - i64::from(min);
+    let v = ((i64::from(value.clamp(min, max)) - i64::from(min)) * 65534 / span - 32767) as i32;
+    // 6% axial dead zone, rescaled to retain full travel.
+    if v.abs() <= 1966 {
+        0
+    } else {
+        (v.signum() * ((v.abs() - 1966) * 32767 / (32767 - 1966))) as i16
+    }
+}
+
+/// Recognize HOGP service UUID 0x1812 or HID Gamepad appearance 0x03c4.
+pub fn advertises_gamepad(mut data: &[u8]) -> bool {
+    while let Some((&n, rest)) = data.split_first() {
+        if n == 0 {
+            break;
+        }
+        let Some(field) = rest.get(..n as usize) else {
+            return false;
+        };
+        if (matches!(field[0], 2 | 3) && field[1..].chunks_exact(2).any(|v| v == [0x12, 0x18]))
+            || (field[0] == 0x19 && field.get(1..3) == Some(&[0xc4, 0x03]))
+        {
+            return true;
+        }
+        data = &rest[n as usize..];
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Standard HID gamepad: 4 unsigned axes, 8-way hat + padding, 16 buttons.
+    const MAP: &[u8] = &[
+        0x05, 1, 0x09, 5, 0xa1, 1, 0x85, 1, 0x15, 0, 0x26, 255, 0, 0x75, 8, 0x95, 4, 0x09, 0x30,
+        0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x81, 2, 0x15, 0, 0x25, 7, 0x75, 4, 0x95, 1, 0x09,
+        0x39, 0x81, 0x42, 0x95, 1, 0x81, 1, 0x05, 9, 0x19, 1, 0x29, 16, 0x15, 0, 0x25, 1, 0x75, 1,
+        0x95, 16, 0x81, 2, 0xc0,
+    ];
+    #[test]
+    fn neutral_and_numbered_report() {
+        let map = ReportMap::parse(MAP).unwrap();
+        assert_eq!(map.report_id, 1);
+        assert_eq!(map.report_len(), 7);
+        assert_eq!(
+            map.decode(&[128, 128, 128, 128, 8, 0, 0]),
+            Ok(Input::NEUTRAL)
+        );
+    }
+    #[test]
+    fn sticks_buttons_hat() {
+        let p = ReportMap::parse(MAP)
+            .unwrap()
+            .decode(&[255, 0, 0, 255, 1, 0xc3, 3])
+            .unwrap();
+        assert_eq!(p.circle, [32767, 32767]);
+        assert_eq!(p.cstick, [-32767, -32767]);
+        assert_eq!(
+            p.buttons,
+            button::A
+                | button::B
+                | button::ZL
+                | button::ZR
+                | button::START
+                | button::SELECT
+                | button::UP
+                | button::RIGHT
+        );
+    }
+    #[test]
+    fn all_hats_and_release() {
+        let m = ReportMap::parse(MAP).unwrap();
+        for (hat, buttons) in [
+            button::UP,
+            button::UP | button::RIGHT,
+            button::RIGHT,
+            button::RIGHT | button::DOWN,
+            button::DOWN,
+            button::DOWN | button::LEFT,
+            button::LEFT,
+            button::LEFT | button::UP,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                m.decode(&[128, 128, 128, 128, hat as u8, 0, 0])
+                    .unwrap()
+                    .buttons,
+                buttons
+            );
+        }
+    }
+    #[test]
+    fn notification_report_id_prefix_is_accepted() {
+        // The test map uses Report ID 1 and a 7-byte input report.
+        let m = ReportMap::parse(MAP).unwrap();
+        let bare = [128, 128, 128, 128, 8, 0, 0];
+        assert_eq!(m.decode(&bare), Ok(Input::NEUTRAL));
+        // Notifications carry the Report ID in front of the same payload.
+        let mut prefixed = [1u8; 8];
+        prefixed[1..].copy_from_slice(&bare);
+        assert_eq!(m.decode(&prefixed), Ok(Input::NEUTRAL));
+        // A wrong leading byte is not a valid notification for this map.
+        let mut wrong = prefixed;
+        wrong[0] = 2;
+        assert_eq!(m.decode(&wrong), Err(Error::ShortReport));
+    }
+    #[test]
+    fn raw_buttons_track_usage_bits() {
+        // MAP is 4 eight-bit axes (32 bits), then a 4-bit hat padded to 8, then
+        // 16 one-bit buttons: 56 bits total. So usage N sits at bit 40 + (N-1).
+        const BUTTON_BASE: usize = 40;
+        let m = ReportMap::parse(MAP).unwrap();
+        for usage in 1..=16u16 {
+            let mut payload = [0u8; 7];
+            let bit = BUTTON_BASE + (usage - 1) as usize;
+            payload[bit / 8] |= 1 << (bit % 8);
+            assert_eq!(
+                m.raw_buttons(&payload),
+                1u16 << (usage - 1),
+                "usage {usage} should appear at bit {}",
+                usage - 1
+            );
+        }
+        assert_eq!(m.raw_buttons(&[0; 7]), 0);
+    }
+    #[test]
+    fn wrong_length_reports_rejected() {
+        let m = ReportMap::parse(MAP).unwrap();
+        assert_eq!(m.report_len(), 7);
+        assert!(m.decode(&[0; 6]).is_err());
+        assert!(m.decode(&[0; 9]).is_err());
+    }
+    #[test]
+    fn malformed_descriptors_do_not_panic() {
+        for n in 0..MAP.len() {
+            assert!(ReportMap::parse(&MAP[..n]).is_err());
+        }
+        for prefix in 0..=255 {
+            let _ = ReportMap::parse(&[prefix, 255, 255, 255, 255]);
+        }
+    }
+    #[test]
+    fn signed_axes_and_dead_zone() {
+        assert_eq!(normalize(-128, -128, 127), -32767);
+        assert_eq!(normalize(127, -128, 127), 32767);
+        assert_eq!(normalize(0, -128, 127), 0);
+    }
+    #[test]
+    fn advertisement_filter_is_bounded() {
+        assert!(advertises_gamepad(&[3, 3, 0x12, 0x18]));
+        assert!(advertises_gamepad(&[3, 0x19, 0xc4, 3]));
+        assert!(!advertises_gamepad(&[255, 3]));
+        assert!(!advertises_gamepad(&[3, 3, 0x0f, 0x18]));
+    }
+}
