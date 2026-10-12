@@ -53,3 +53,12 @@ References: Bluetooth Core, Vol 4 Part E §§7.8.18, 7.8.31–32; Vol 3 Part A
 `handle_notification_packet` logs every ATT notification handle and length
 at debug level (disabled by default), before handle filtering, so a silent controller is distinguishable from one
 notifying a handle we did not subscribe to.
+
+## Persistent bond logging
+
+`security_manager/mod.rs` now logs peer addresses rather than whole identities
+(which can contain an IRK). Peripheral pairing debug messages likewise omit bond
+keys; the IRK-received trace no longer formats the key. This prevents the new
+persistent-bond path from exposing stored key material through these log calls.
+Bond serialization/restoration is application code; no security protocol behavior
+was changed for persistence.

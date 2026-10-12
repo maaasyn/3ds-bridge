@@ -6,12 +6,18 @@ use crate::{
 };
 const COMBO: u16 = Button::LeftStick.mask() | Button::RightStick.mask();
 
+#[derive(Clone, Copy)]
+enum Gesture {
+    Idle,
+    Holding { since_ms: u64 },
+    Latched,
+}
+
 pub struct MappingToggle {
     base: Profile,
     state: State,
     swapped: bool,
-    since_ms: Option<u64>,
-    latched: bool,
+    gesture: Gesture,
 }
 impl MappingToggle {
     pub const fn new(base: Profile) -> Self {
@@ -19,14 +25,16 @@ impl MappingToggle {
             base,
             state: State::NEUTRAL,
             swapped: false,
-            since_ms: None,
-            latched: false,
+            gesture: Gesture::Idle,
         }
+    }
+    pub fn restore(&mut self, swapped: bool) {
+        self.swapped = swapped;
+        self.disconnect();
     }
     pub fn disconnect(&mut self) {
         self.state = State::NEUTRAL;
-        self.since_ms = None;
-        self.latched = false;
+        self.gesture = Gesture::Idle;
     }
     pub fn update(&mut self, state: State, now_ms: u64) -> (Input, Option<bool>) {
         self.state = state;
@@ -36,21 +44,20 @@ impl MappingToggle {
     pub fn tick(&mut self, now_ms: u64) -> (Input, Option<bool>) {
         let held = self.state.buttons & COMBO;
         let mut changed = None;
-        if held == 0 {
-            self.since_ms = None;
-            self.latched = false;
-        } else if held == COMBO && !self.latched {
-            let start = *self.since_ms.get_or_insert(now_ms);
-            if now_ms.saturating_sub(start) >= 2000 {
+        self.gesture = match (held, self.gesture) {
+            (0, _) => Gesture::Idle,
+            (_, Gesture::Latched) => Gesture::Latched,
+            (COMBO, Gesture::Holding { since_ms }) if now_ms.saturating_sub(since_ms) >= 2000 => {
                 self.swapped = !self.swapped;
-                self.latched = true;
                 changed = Some(self.swapped);
+                Gesture::Latched
             }
-        } else if !self.latched {
-            self.since_ms = None;
-        }
+            (COMBO, Gesture::Holding { since_ms }) => Gesture::Holding { since_ms },
+            (COMBO, Gesture::Idle) => Gesture::Holding { since_ms: now_ms },
+            _ => Gesture::Idle,
+        };
         // Neutral while performing the shortcut, including partial release after activation.
-        if held == COMBO || self.latched {
+        if held == COMBO || matches!(self.gesture, Gesture::Latched) {
             return (Input::NEUTRAL, changed);
         }
         let mut profile = self.base;
@@ -130,6 +137,26 @@ mod tests {
                         ..State::NEUTRAL
                     },
                     10000
+                )
+                .0
+                .buttons,
+            button::B
+        );
+    }
+    #[test]
+    fn restore_mode_starts_with_neutral_and_no_pending_gesture() {
+        let mut mapping = MappingToggle::new(Profile::LABELS);
+        mapping.update(HOLD, 0);
+        mapping.restore(true);
+        assert_eq!(mapping.tick(3000), (Input::NEUTRAL, None));
+        assert_eq!(
+            mapping
+                .update(
+                    State {
+                        buttons: Button::A.mask(),
+                        ..State::NEUTRAL
+                    },
+                    3001
                 )
                 .0
                 .buttons,

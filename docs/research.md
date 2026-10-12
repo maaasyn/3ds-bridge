@@ -101,10 +101,14 @@ shorten the BLE supervision timeout would have reduced link tolerance and made
 the periodic disconnects worse. It was not applied. Recommendations should be
 checked against logs rather than taken on authority.
 
-## Current open verification
+## Current verification
 
-All pinned sources are now available and the combined stack compiles and runs.
-Descriptor discovery is implemented in the vendored TrouBLE extension. Current
-uncertainties are physical mapping verification on the newly flashed firmware,
-ten-minute sustained-input stability, and the untested 3DS network leg. See
-[validation](validation.md); source availability is no longer a blocker.
+The pinned stack compiles and runs. The user confirmed physical button mapping
+and controller movement on the 3DS. Ten-minute sustained-input stress testing and
+the new persistent bond/swap reboot procedure remain hardware checks; see
+[validation](validation.md). Source availability is no longer a blocker.
+
+Persistence uses esp-storage 0.8.1, whose esp-hal dependency accepts the pinned
+1.0.0. Only the embedded-storage NOR traits are used; no NVS SDK is linked.
+The reserved partition uses the standard data/nvs subtype for espflash 4.3
+compatibility, but contains the bridge's own versioned journal, not NVS records.

@@ -7,6 +7,7 @@ name = "bridge-core"
 version = "0.1.0-alpha.1"
 dependencies = [
  "edge-dhcp",
+ "embedded-storage",
 ]
 
 [[package]]
@@ -32,6 +33,12 @@ name = "edge-raw"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6207c84e9bc8df8ef3c155196df290f2a51f010bd60c2e78366e51979988bdb5"
+
+[[package]]
+name = "embedded-storage"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a21dea9854beb860f3062d10228ce9b976da520a73474aed3171ec276bc0c032"
 
 [[package]]
 name = "hash32"

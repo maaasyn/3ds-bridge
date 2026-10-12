@@ -13,6 +13,8 @@ simulate = []
 ble = ["esp-radio/ble", "esp-radio/coex", "dep:trouble-host", "dep:bt-hci"]
 
 [dependencies]
+esp-storage = { version = "=0.8.1", features = ["esp32c3"] }
+embedded-storage = "=0.3.1"
 bridge-core = { path = "../core" }
 esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }
 esp-radio = { version = "=0.17.0", features = ["esp32c3", "wifi", "unstable", "log-04"] }

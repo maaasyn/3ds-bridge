@@ -1,4 +1,4 @@
-//! HOGP central with fresh non-bondable pairing per session.
+//! HOGP central with one persistent controller bond.
 use bridge_core::mapping_toggle::MappingToggle;
 use bridge_core::{
     gamepad::State,
@@ -35,14 +35,14 @@ const KEEPALIVE_REPORT: [u8; 8] = [0x0f, 0, 0, 0, 0, 0, 0, 0];
 /// magnitude because the controller ignored a partial mask in testing.
 type Note = (u8, u16);
 
-/// "Cut the hair": the brisk, rising villager reaction from Animal Crossing.
-/// Notes are an approximation of the jingle, not a transcription of it.
-/// Short buzz played once when the HID session comes up. Deliberately plain:
-/// the written-out melody was more novelty than the bridge needed.
+/// Brief feedback once the HID session is ready.
 const CONNECT_BUZZ: Note = (60, 60);
 static MAPPING: Mutex<CriticalSectionRawMutex, RefCell<MappingToggle>> =
     Mutex::new(RefCell::new(MappingToggle::new(crate::config::MAPPING)));
 static FOUND: Signal<CriticalSectionRawMutex, (AddrKind, BdAddr)> = Signal::new();
+pub fn restore_mapping(swapped: bool) {
+    MAPPING.lock(|mapping| mapping.borrow_mut().restore(swapped));
+}
 pub fn input() -> Input {
     let result = MAPPING.lock(|mapping| mapping.borrow_mut().tick(Instant::now().as_millis()));
     report_mapping(result)
@@ -52,6 +52,7 @@ fn disconnect_input() {
 }
 fn report_mapping((input, changed): (Input, Option<bool>)) -> Input {
     if let Some(swapped) = changed {
+        crate::storage::set_swap(swapped);
         log::info!(
             "Mapping: face swap {} (A/B and X/Y); hold L3+R3 for 2s to toggle",
             if swapped { "ON" } else { "OFF" }
@@ -97,6 +98,12 @@ pub async fn task(
         .set_random_generator_seed(&mut rng)
         .set_io_capabilities(IoCapabilities::NoInputNoOutput);
     drop(rng);
+    if let Some(bond) = crate::storage::settings().bond {
+        match stack.add_bond_information(crate::bonds::decode(bond)) {
+            Ok(()) => log::info!("BLE restored saved bond"),
+            Err(error) => log::error!("BLE bond restore failed: {:?}", error),
+        }
+    }
     let Host {
         central,
         mut runner,
@@ -117,7 +124,16 @@ async fn reconnect<'a>(
     stack: &'a BleStack<'a>,
     mut central: Central<'a, Controller, DefaultPacketPool>,
 ) {
-    let mut preferred = None;
+    let mut preferred = crate::storage::settings().bond.map(|bond| {
+        (
+            if bond.random_address {
+                AddrKind::RANDOM
+            } else {
+                AddrKind::PUBLIC
+            },
+            BdAddr::new(bond.address),
+        )
+    });
     let mut failures = 0u32;
     loop {
         disconnect_input();
@@ -168,8 +184,11 @@ async fn reconnect<'a>(
             match with_timeout(Duration::from_secs(10), central.connect(&config)).await {
                 Ok(Ok(connection)) => {
                     log::info!("BLE connected {:?}", address);
-                    let result =
-                        select(events(stack, &connection), gamepad(stack, &connection)).await;
+                    let result = select(
+                        events(stack, &connection, kind),
+                        gamepad(stack, &connection),
+                    )
+                    .await;
                     disconnect_input();
                     match &result {
                         Either::First(_) => {
@@ -197,7 +216,11 @@ async fn reconnect<'a>(
     }
 }
 
-async fn events(stack: &BleStack<'_>, connection: &Connection<'_, DefaultPacketPool>) {
+async fn events(
+    stack: &BleStack<'_>,
+    connection: &Connection<'_, DefaultPacketPool>,
+    kind: AddrKind,
+) {
     loop {
         match connection.next().await {
             ConnectionEvent::Disconnected { reason } => {
@@ -213,10 +236,9 @@ async fn events(stack: &BleStack<'_>, connection: &Connection<'_, DefaultPacketP
                 security_level,
             } => {
                 log::info!("paired {:?}", security_level);
-                // Deliberately not storing the bond: see gamepad(). Keeping a
-                // RAM-only LTK across sessions causes a MIC failure on reconnect.
-                if bond.is_some() {
-                    log::warn!("unexpected bond returned during non-bondable pairing");
+                if let Some(bond) = bond.filter(|bond| bond.is_bonded) {
+                    crate::storage::set_bond(crate::bonds::encode(&bond, kind));
+                    log::info!("BLE bond queued for persistence");
                 }
             }
             ConnectionEvent::RequestConnectionParams {
@@ -269,17 +291,12 @@ async fn gamepad<'a>(
     stack: &'a BleStack<'a>,
     connection: &Connection<'a, DefaultPacketPool>,
 ) -> Result<(), &'static str> {
-    // Pair non-bondable on purpose. A persistent bond only works if the LTK is
-    // also stored in flash; TrouBLE keeps it in RAM and loses it on reset, so
-    // reusing one re-encrypts with a key the controller no longer agrees with
-    // and the link dies on a MIC failure. Fresh Just Works pairing every
-    // session is what the working Xbox reference implementation does.
     if !connection
         .security_level()
         .map_err(|_| "security state")?
         .encrypted()
     {
-        connection.set_bondable(false).map_err(|_| "bondable")?;
+        connection.set_bondable(true).map_err(|_| "bondable")?;
         connection
             .request_security()
             .map_err(|_| "request security")?;

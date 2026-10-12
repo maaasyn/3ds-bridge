@@ -4,29 +4,31 @@
 #[cfg(feature = "ble")]
 mod ble;
 #[cfg(feature = "ble")]
+mod bonds;
+#[cfg(feature = "ble")]
 mod config;
 mod dhcp;
 mod diagnostics;
+mod network;
+mod storage;
 
 use bridge_core::protocol::{Input, PORT};
 use embassy_executor::Spawner;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
-use embassy_net::{Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
+use embassy_net::{Ipv4Address, Ipv4Cidr, Stack, StackResources, StaticConfigV4};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock, interrupt::software::SoftwareInterruptControl, timer::timg::TimerGroup,
 };
-use esp_radio::wifi::{
-    AccessPointConfig, AuthMethod, ModeConfig, WifiController, WifiDevice, WifiEvent,
-};
+
 use static_cell::StaticCell;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 static RADIO: StaticCell<esp_radio::Controller<'static>> = StaticCell::new();
 static NETWORK: StaticCell<StackResources<3>> = StaticCell::new();
-const CONSOLE: Ipv4Address = Ipv4Address::new(192, 168, 4, 2);
+const CONSOLE: Ipv4Address = bridge_core::dhcp::CLIENT;
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
@@ -37,11 +39,17 @@ async fn main(spawner: Spawner) -> ! {
     let timers = TimerGroup::new(peripherals.TIMG0);
     let interrupts = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timers.timer0, interrupts.software_interrupt0);
+    let flash = esp_storage::FlashStorage::new(peripherals.FLASH);
+    if let Some(journal) = storage::load(flash) {
+        spawner.spawn(storage::task(journal)).unwrap();
+    }
+    #[cfg(feature = "ble")]
+    ble::restore_mapping(storage::settings().swapped);
     let radio = RADIO.init(esp_radio::init().expect("radio init"));
     let (controller, interfaces) =
         esp_radio::wifi::new(radio, peripherals.WIFI, Default::default()).expect("Wi-Fi init");
     let network = embassy_net::Config::ipv4_static(StaticConfigV4 {
-        address: Ipv4Cidr::new(Ipv4Address::new(192, 168, 4, 1), 24),
+        address: Ipv4Cidr::new(bridge_core::dhcp::SERVER, 24),
         gateway: None,
         dns_servers: Default::default(),
     });
@@ -56,52 +64,14 @@ async fn main(spawner: Spawner) -> ! {
     );
     diagnostics::install();
     spawner.spawn(diagnostics::task(stack)).unwrap();
-    spawner.spawn(network_task(runner)).unwrap();
+    spawner.spawn(network::runner(runner)).unwrap();
     spawner.spawn(dhcp::task(stack)).unwrap();
-    spawner.spawn(access_point(controller)).unwrap();
+    spawner.spawn(network::access_point(controller)).unwrap();
     #[cfg(feature = "ble")]
     spawner.spawn(ble::task(radio, peripherals.BT)).unwrap();
     log::info!("AP 3DS-Bridge, 192.168.4.1/24; DHCP assigns console 192.168.4.2");
     log::info!("simulation enabled: {}", cfg!(feature = "simulate"));
     send_inputs(stack).await
-}
-
-#[embassy_executor::task]
-async fn network_task(mut runner: Runner<'static, WifiDevice<'static>>) {
-    runner.run().await;
-}
-
-#[embassy_executor::task]
-async fn access_point(mut controller: WifiController<'static>) {
-    let config = ModeConfig::AccessPoint(
-        AccessPointConfig::default()
-            .with_ssid("3DS-Bridge".into())
-            .with_password("12345678".into())
-            .with_auth_method(AuthMethod::Wpa2Personal)
-            .with_channel(6)
-            .with_max_connections(1),
-    );
-    loop {
-        if let Err(e) = controller.set_config(&config) {
-            log::warn!("AP configuration error: {:?}", e);
-            Timer::after_secs(2).await;
-            continue;
-        }
-        match with_timeout(Duration::from_secs(10), controller.start_async()).await {
-            Ok(Ok(())) => {
-                log::info!(
-                    "AP started: SSID=3DS-Bridge channel=6 security=WPA2-Personal max_clients=1; DHCP enabled; no DNS/Internet"
-                );
-                controller.wait_for_event(WifiEvent::ApStop).await;
-                log::warn!("AP stopped; restarting");
-            }
-            result => {
-                log::warn!("AP start failed: {:?}", result);
-                let _ = with_timeout(Duration::from_secs(2), controller.stop_async()).await;
-            }
-        }
-        Timer::after_secs(1).await;
-    }
 }
 
 async fn send_inputs(stack: Stack<'static>) -> ! {

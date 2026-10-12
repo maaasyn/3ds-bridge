@@ -267,7 +267,7 @@ impl Pairing {
                 if is_success {
                     let pairing_data = self.pairing_data.borrow();
                     if let Some(bond) = pairing_data.bond_information.as_ref() {
-                        debug!("bond info: {:?}", bond);
+                        debug!("bond established for {:?}", bond.identity.bd_addr);
                         let pairing_bond = if pairing_data.want_bonding() {
                             Some(bond.clone())
                         } else {
@@ -400,7 +400,7 @@ impl Pairing {
                 if is_success {
                     debug!("Step::Success");
                     if let Some(bond) = pairing_data.bond_information.as_ref() {
-                        debug!("bond info: {:?}", bond);
+                        debug!("bond established for {:?}", bond.identity.bd_addr);
                         let pairing_bond = if pairing_data.want_bonding() {
                             ops.try_update_bond_information(bond)?;
                             Some(bond.clone())
@@ -477,7 +477,7 @@ impl Pairing {
             bond.identity.irk = Some(irk);
         }
 
-        trace!("Identity information: IRK: {:?}", irk);
+        trace!("Identity resolving key received");
         Ok(Step::WaitingIdentitityAddressInformation)
     }
 

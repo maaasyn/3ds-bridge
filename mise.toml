@@ -13,7 +13,7 @@ run = "../tools/rust.sh build --release --locked --offline"
 [tasks.flash]
 description = "Build and flash; stop the serial logger first"
 depends = ["build"]
-run = "espflash flash --port ${PORT:-/dev/cu.usbmodem1101} firmware/target/riscv32imc-unknown-none-elf/release/three-ds-bridge"
+run = "espflash flash --partition-table firmware/partitions.csv --port ${PORT:-/dev/cu.usbmodem1101} firmware/target/riscv32imc-unknown-none-elf/release/three-ds-bridge"
 
 [tasks.test]
 description = "Check formatting, host tests and host/firmware lints"
@@ -25,3 +25,8 @@ run = [
   "python3 -m unittest discover -s tools -p 'test_*.py'",
   "cd firmware && ../tools/rust.sh fmt --all --check && ../tools/rust.sh clippy --locked --offline --all-targets -- -D warnings",
 ]
+
+[tasks.forget]
+description = "Erase stored controller bond and mapping preference, then flash"
+depends = ["build"]
+run = "espflash flash --partition-table firmware/partitions.csv --erase-parts bridge-store --port ${PORT:-/dev/cu.usbmodem1101} firmware/target/riscv32imc-unknown-none-elf/release/three-ds-bridge"

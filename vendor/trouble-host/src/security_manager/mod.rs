@@ -208,7 +208,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
     }
 
     fn get_peer_bond_information(&self, identity: &Identity) -> Option<BondInformation> {
-        trace!("[security manager] Find long term key for {:?}", identity);
+        trace!("[security manager] Find long term key for {:?}", identity.bd_addr);
         self.state.borrow().bond.iter().find_map(|bond| {
             if bond.identity.match_identity(identity) {
                 Some(bond.clone())
@@ -220,7 +220,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
     /// Get the long term key for peer
     pub(crate) fn get_peer_long_term_key(&self, identity: &Identity) -> Option<LongTermKey> {
-        trace!("[security manager] Find long term key for {:?}", identity);
+        trace!("[security manager] Find long term key for {:?}", identity.bd_addr);
         self.state.borrow().bond.iter().find_map(|bond| {
             if bond.identity.match_identity(identity) {
                 Some(bond.ltk)
@@ -237,7 +237,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
     /// Add a bonded device
     pub(crate) fn add_bond_information(&self, bond_information: BondInformation) -> Result<(), Error> {
-        trace!("[security manager] Add bond for {:?}", bond_information.identity);
+        trace!("[security manager] Add bond for {:?}", bond_information.identity.bd_addr);
         let index = self
             .state
             .borrow()
@@ -261,7 +261,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
 
     /// Remove a bonded device
     pub(crate) fn remove_bond_information(&self, identity: Identity) -> Result<(), Error> {
-        trace!("[security manager] Remove bond for {:?}", identity);
+        trace!("[security manager] Remove bond for {:?}", identity.bd_addr);
         let index = self
             .state
             .borrow_mut()
@@ -617,7 +617,7 @@ impl<const BOND_COUNT: usize> SecurityManager<BOND_COUNT> {
                             } else if let Some(identity) = storage.peer_identity.as_ref() {
                                 match self.get_peer_bond_information(identity) {
                                     Some(bond) if event_data.enabled != EncryptionEnabledLevel::Off => {
-                                        info!("[smp] Encryption changed to true using bond {:?}", bond.identity);
+                                        info!("[smp] Encryption changed to true using bond {:?}", bond.identity.bd_addr);
                                         storage.security_level = bond.security_level;
                                     }
                                     _ => {
@@ -760,7 +760,7 @@ impl<'sm, 'cm, 'cm2, 'cs, const B: usize, P: PacketPool> PairingOps<P> for Pairi
         security_level: SecurityLevel,
         is_bonded: bool,
     ) -> Result<BondInformation, Error> {
-        info!("Enabling encryption for {:?}", self.peer_identity);
+        info!("Enabling encryption for {:?}", self.peer_identity.bd_addr);
         let bond_info = BondInformation {
             ltk: *ltk,
             identity: self.peer_identity,
