@@ -273,3 +273,24 @@ corrects incoming/outgoing flag bytes, with a wire-level regression (31 core tes
 now pass). No dependency source was edited. Subsequent hardware logs showed
 repeated REQUEST/ACK attempts and departure; this remains an open console-side
 acceptance/network verification issue, not proof of a successful retained lease.
+
+## Runtime face-button swap
+
+User reports controller movement now works on the 3DS, confirming the input path
+by user observation (not an assistant-observed console test). Added two-second
+L3+R3 hold to toggle physical A/B and X/Y source assignments relative to the
+configured base profile. No HOME/Rosalina controls reused. Gesture sends neutral,
+latches until both clicks release, cancels on disconnect and preserves selected
+mode across reconnect. No persistent flash setting. Both HID publication and the
+60Hz input read update the state machine, so unchanged reports cannot stall timing.
+
+33 core tests cover the hold threshold without notifications, all four swaps,
+partial release/re-press latch, short holds, disconnect cancellation and mode
+retention. Added tools/rust.sh for mise tasks after finding Homebrew Rust 1.98.1
+overriding rustup stable 1.97.1 in task shells. No vendor changes.
+
+Runtime-toggle image flashed successfully 2026-10-12 13:51:00 UTC, 877,968 bytes.
+`mise run test` passed (33 core, 70 bt-hci, logger regression and formatting/lints),
+firmware check and release build passed. Physical L3+R3 operation remains for the
+user to exercise. Restored missing pyserial 3.5 for the currently selected host
+Python; firmware remains Rust-only.

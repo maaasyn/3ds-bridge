@@ -1,10 +1,11 @@
 //! HOGP central with fresh non-bondable pairing per session.
+use bridge_core::mapping_toggle::MappingToggle;
 use bridge_core::{
     gamepad::State,
     hid::{ReportMap, advertises_gamepad},
     protocol::Input,
 };
-use core::cell::Cell;
+use core::cell::RefCell;
 use embassy_futures::select::{Either, select};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
@@ -39,19 +40,32 @@ type Note = (u8, u16);
 /// Short buzz played once when the HID session comes up. Deliberately plain:
 /// the written-out melody was more novelty than the bridge needed.
 const CONNECT_BUZZ: Note = (60, 60);
-static INPUT: Mutex<CriticalSectionRawMutex, Cell<Input>> = Mutex::new(Cell::new(Input::NEUTRAL));
+static MAPPING: Mutex<CriticalSectionRawMutex, RefCell<MappingToggle>> =
+    Mutex::new(RefCell::new(MappingToggle::new(crate::config::MAPPING)));
 static FOUND: Signal<CriticalSectionRawMutex, (AddrKind, BdAddr)> = Signal::new();
 pub fn input() -> Input {
-    INPUT.lock(Cell::get)
+    let result = MAPPING.lock(|mapping| mapping.borrow_mut().tick(Instant::now().as_millis()));
+    report_mapping(result)
 }
-fn publish(input: Input) {
-    INPUT.lock(|s| s.set(input));
+fn disconnect_input() {
+    MAPPING.lock(|mapping| mapping.borrow_mut().disconnect());
 }
-
+fn report_mapping((input, changed): (Input, Option<bool>)) -> Input {
+    if let Some(swapped) = changed {
+        log::info!(
+            "Mapping: face swap {} (A/B and X/Y); hold L3+R3 for 2s to toggle",
+            if swapped { "ON" } else { "OFF" }
+        );
+    }
+    input
+}
 fn publish_gamepad(state: State) -> Input {
-    let mapped = crate::config::MAPPING.apply(state);
-    publish(mapped);
-    mapped
+    let result = MAPPING.lock(|mapping| {
+        mapping
+            .borrow_mut()
+            .update(state, Instant::now().as_millis())
+    });
+    report_mapping(result)
 }
 
 struct Advertisements;
@@ -93,7 +107,7 @@ pub async fn task(
         reconnect(&stack, central),
     )
     .await;
-    publish(Input::NEUTRAL);
+    disconnect_input();
     log::error!("BLE host terminated: {:?}; restarting MCU", result);
     Timer::after_secs(2).await;
     esp_hal::system::software_reset();
@@ -106,7 +120,7 @@ async fn reconnect<'a>(
     let mut preferred = None;
     let mut failures = 0u32;
     loop {
-        publish(Input::NEUTRAL);
+        disconnect_input();
         let found = if let Some(peer) = preferred.take() {
             log::info!("BLE reconnecting to previous peer");
             Some(peer)
@@ -156,7 +170,7 @@ async fn reconnect<'a>(
                     log::info!("BLE connected {:?}", address);
                     let result =
                         select(events(stack, &connection), gamepad(stack, &connection)).await;
-                    publish(Input::NEUTRAL);
+                    disconnect_input();
                     match &result {
                         Either::First(_) => {
                             // The peer closed the link; retry it directly.
@@ -551,7 +565,7 @@ async fn reports(client: &Client<'_>) -> Result<(), &'static str> {
                             bytes.len(),
                             map.report_len()
                         );
-                        publish(Input::NEUTRAL);
+                        disconnect_input();
                         return Err("invalid report");
                     }
                 }

@@ -1,3 +1,6 @@
+[env]
+_.path = ["{{env.HOME}}/.cargo/bin"]
+
 [tasks.log]
 description = "Stream USB logs to /tmp/3ds-bridge/device.log (bounded rotation)"
 run = "./tools/log.sh"
@@ -5,7 +8,7 @@ run = "./tools/log.sh"
 [tasks.build]
 description = "Build release firmware for ESP32-C3"
 dir = "firmware"
-run = "cargo +stable build --release --locked --offline"
+run = "../tools/rust.sh build --release --locked --offline"
 
 [tasks.flash]
 description = "Build and flash; stop the serial logger first"
@@ -15,10 +18,10 @@ run = "espflash flash --port ${PORT:-/dev/cu.usbmodem1101} firmware/target/riscv
 [tasks.test]
 description = "Check formatting, host tests and host/firmware lints"
 run = [
-  "cargo fmt --all --check",
-  "cargo clippy --offline --all-targets -- -D warnings",
-  "cargo test --offline",
-  "cargo test --manifest-path vendor/bt-hci/Cargo.toml --lib --locked --offline",
+  "./tools/rust.sh fmt --all --check",
+  "./tools/rust.sh clippy --offline --all-targets -- -D warnings",
+  "./tools/rust.sh test --offline",
+  "./tools/rust.sh test --manifest-path vendor/bt-hci/Cargo.toml --lib --locked --offline",
   "python3 -m unittest discover -s tools -p 'test_*.py'",
-  "cd firmware && cargo fmt --all --check && cargo clippy --locked --offline --all-targets -- -D warnings",
+  "cd firmware && ../tools/rust.sh fmt --all --check && ../tools/rust.sh clippy --locked --offline --all-targets -- -D warnings",
 ]

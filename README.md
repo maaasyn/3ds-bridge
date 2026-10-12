@@ -136,6 +136,15 @@ separate button profile even if their descriptor parses.
 
 ## Remapping
 
+**Runtime shortcut: hold both stick clicks (L3 + R3) for two seconds**, then
+release both. This toggles A↔B and X↔Y relative to the configured profile.
+With the default LABELS profile, swap ON matches Nintendo button positions;
+swap OFF matches printed letters. Serial logs show `Mapping: face swap ON/OFF`.
+The hold sends neutral input and toggles only once until both clicks are released.
+Selection survives controller reconnection but resets on ESP power/reset; it is
+not stored in flash. Timing runs at 60 Hz even without new HID notifications.
+
+
 The pipeline is `HID report → gamepad::State → remap::Profile → protocol::Input → UDP`.
 The decoder preserves physical Xbox buttons (including stick clicks), both analog
 triggers and normalized stick positions. It does not assign Nintendo actions.
@@ -227,7 +236,7 @@ failure cannot deliver neutral. Stop InputRedirection to clear that situation.
 
 ## Source and tests
 
-- `core/`: HID decoder, controller state, remapping profiles, packet encoder, DHCP policy and 31 host tests.
+- `core/`: HID decoder, controller state, remapping profiles, packet encoder, DHCP policy and 33 host tests.
 - `firmware/src/main.rs`: AP, Embassy network runner and 60 Hz UDP sender.
 - `firmware/src/ble.rs`: central, pairing, discovery, input and reconnection.
 - `vendor/trouble-host/`: published 0.5.0 with bounded HID descriptor discovery,
@@ -284,3 +293,6 @@ client may have to wait for the single ten-minute lease to expire or reset the E
 
 The DHCP wrapper corrects edge-dhcp 0.6.0’s broadcast flag bit at the wire boundary
 (0x8000 per RFC 2131), covered by a raw-byte regression test.
+
+Mise build/test tasks use `tools/rust.sh` to select rustup stable even when Homebrew
+Rust comes first in the shell PATH.

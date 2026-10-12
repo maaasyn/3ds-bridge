@@ -6,4 +6,5 @@ pub mod protocol;
 
 pub mod dhcp;
 pub mod gamepad;
+pub mod mapping_toggle;
 pub mod remap;
