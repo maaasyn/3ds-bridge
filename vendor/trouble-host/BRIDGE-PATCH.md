@@ -21,30 +21,35 @@ Verified against an Xbox Wireless Controller Model 1914, where it selects
 handle 34 — the same handle the independent `esp-xbox-controller-rs`
 implementation selects.
 
-## `Connection::accept_connection_params_or_l2cap`
+## Connection parameter request routing
 
-Answer a connection parameter update request, falling back to replying over L2CAP
-signalling when the controller rejects `LeConnUpdate`.
+Replaces the former `accept_connection_params_or_l2cap` fallback. The former
+claim that a second L2CAP reply is always safe was incorrect.
 
-An Xbox Wireless Controller Model 1914 sends an LE Connection Parameter Update
-Request shortly after pairing. The ESP32-C3 controller answers `LeConnUpdate`
-with `HCI Command Disallowed` (status `0x0C`). Upstream treats that as fatal and
-returns **before replying to the peer at all**, leaving the controller's request
-unanswered; the controller then drops the link roughly a minute later with
-`Remote User Terminated Connection`. Eighteen consecutive failures were observed,
-matching the reported symptom of a disconnect every minute or so.
+- `ConnectionEvent::RequestConnectionParams` and its GATT equivalent carry
+  `l2cap_identifier: Option<u8>`: None for HCI/Link Layer, Some(peer ID) for L2CAP.
+- Both event producers now preserve the requested **maximum** interval instead
+  of copying the minimum interval into both fields.
+- `Connection::accept_connection_params` takes the request origin. HCI requests
+  use the synchronous LE Remote Connection Parameter Request Reply directly;
+  they do not first initiate a conflicting LE Connection Update.
+- L2CAP requests initiate LE Connection Update and send an accept/reject response
+  with the **original request identifier**. The old helpers generated a new ID
+  and are removed. An HCI reply is never sent for an L2CAP request.
+- The bt-hci companion patch declares the two HCI replies as command-complete
+  commands returning a connection handle (see its BRIDGE-PATCH.md).
 
-A peripheral never needs `LeConnUpdate` to answer this request — replying over
-the L2CAP signalling channel is the portable path and is accepted by every
-controller. Upstream itself already uses it on the branch where the controller
-lacks the request procedure feature; this patch reaches it unconditionally.
+Evidence: `map2.log` shows L2CAP requests (7.5 ms interval, latency 0, 3 s timeout)
+followed by `Command Disallowed`. The old implementation selected reply transport
+based on local controller feature bits rather than the received request type.
+This is a concrete protocol defect. Attribution of every remote disconnect to
+it, and ten-minute stability after correction, still require a connected gamepad.
 
-`accept_connection_params_or_l2cap` tries upstream first and, on any failure
-other than a disconnect, answers over L2CAP and returns `Ok` so the caller does
-not treat a recovered request as a session failure.
+References: Bluetooth Core, Vol 4 Part E §§7.8.18, 7.8.31–32; Vol 3 Part A
+§§4.20–21. [HCI specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host-controller-interface/host-controller-interface-functional-specification.html).
 
 ## Diagnostic logging
 
 `handle_notification_packet` logs every ATT notification handle and length
-before handle filtering, so a silent controller is distinguishable from one
+at debug level (disabled by default), before handle filtering, so a silent controller is distinguishable from one
 notifying a handle we did not subscribe to.

@@ -3,6 +3,10 @@
 
 #[cfg(feature = "ble")]
 mod ble;
+#[cfg(feature = "ble")]
+mod config;
+mod dhcp;
+mod diagnostics;
 
 use bridge_core::protocol::{Input, PORT};
 use embassy_executor::Spawner;
@@ -21,7 +25,7 @@ use static_cell::StaticCell;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 static RADIO: StaticCell<esp_radio::Controller<'static>> = StaticCell::new();
-static NETWORK: StaticCell<StackResources<2>> = StaticCell::new();
+static NETWORK: StaticCell<StackResources<3>> = StaticCell::new();
 const CONSOLE: Ipv4Address = Ipv4Address::new(192, 168, 4, 2);
 
 #[esp_rtos::main]
@@ -50,11 +54,14 @@ async fn main(spawner: Spawner) -> ! {
         NETWORK.init(StackResources::new()),
         seed,
     );
+    diagnostics::install();
+    spawner.spawn(diagnostics::task(stack)).unwrap();
     spawner.spawn(network_task(runner)).unwrap();
+    spawner.spawn(dhcp::task(stack)).unwrap();
     spawner.spawn(access_point(controller)).unwrap();
     #[cfg(feature = "ble")]
     spawner.spawn(ble::task(radio, peripherals.BT)).unwrap();
-    log::info!("AP 3DS-Bridge, 192.168.4.1/24; set console to 192.168.4.2");
+    log::info!("AP 3DS-Bridge, 192.168.4.1/24; DHCP assigns console 192.168.4.2");
     log::info!("simulation enabled: {}", cfg!(feature = "simulate"));
     send_inputs(stack).await
 }
@@ -82,7 +89,9 @@ async fn access_point(mut controller: WifiController<'static>) {
         }
         match with_timeout(Duration::from_secs(10), controller.start_async()).await {
             Ok(Ok(())) => {
-                log::info!("AP started");
+                log::info!(
+                    "AP started: SSID=3DS-Bridge channel=6 security=WPA2-Personal max_clients=1; DHCP enabled; no DNS/Internet"
+                );
                 controller.wait_for_event(WifiEvent::ApStop).await;
                 log::warn!("AP stopped; restarting");
             }
@@ -105,15 +114,23 @@ async fn send_inputs(stack: Stack<'static>) -> ! {
     let epoch = Instant::now();
     let mut sent = 0u32;
     let mut dropped = 0u32;
+    let mut errors = 0u32;
+    let mut last_error = None;
+    let mut previous_sent = 0u32;
+    let mut max_late_us = 0u64;
+    let mut max_send_us = 0u64;
     let mut next_log = Instant::now() + Duration::from_secs(10);
     loop {
         // Calculate each absolute deadline to avoid drift and catch-up bursts.
         let elapsed = Instant::now().duration_since(epoch).as_micros();
         let frame = elapsed * 60 / 1_000_000 + 1;
-        Timer::at(epoch + Duration::from_micros(frame * 1_000_000 / 60)).await;
+        let deadline = epoch + Duration::from_micros(frame * 1_000_000 / 60);
+        Timer::at(deadline).await;
+        max_late_us = max_late_us.max(Instant::now().duration_since(deadline).as_micros());
         let state = current_input(epoch);
-        if stack.is_link_up() {
+        if stack.is_link_up() && diagnostics::associated() {
             // Bound queue wait: input updates must never wait for absent receivers.
+            let send_start = Instant::now();
             match with_timeout(
                 Duration::from_millis(3),
                 socket.send_to(&state.encode(), (CONSOLE, PORT)),
@@ -121,15 +138,32 @@ async fn send_inputs(stack: Stack<'static>) -> ! {
             .await
             {
                 Ok(Ok(())) => sent = sent.wrapping_add(1),
-                _ => dropped = dropped.wrapping_add(1),
+                Ok(Err(error)) => {
+                    errors = errors.wrapping_add(1);
+                    last_error = Some(error);
+                }
+                Err(_) => dropped = dropped.wrapping_add(1),
             }
+            max_send_us = max_send_us.max(Instant::now().duration_since(send_start).as_micros());
         }
         if Instant::now() >= next_log {
             log::info!(
-                "UDP queued={}, queue errors/timeouts={} (not delivery ACKs)",
+                "UDP queued={}, queue timeouts={}, max_late_us={}, max_send_us={} (not delivery ACKs)",
                 sent,
-                dropped
+                dropped,
+                max_late_us,
+                max_send_us
             );
+            log::info!(
+                "UDP health: queued_in_window={} send_errors={} last_error={:?} client_associated={}; zero progress with a client suggests unresolved target IP/ARP",
+                sent.wrapping_sub(previous_sent),
+                errors,
+                last_error,
+                diagnostics::associated()
+            );
+            previous_sent = sent;
+            max_late_us = 0;
+            max_send_us = 0;
             next_log = Instant::now() + Duration::from_secs(10);
         }
     }

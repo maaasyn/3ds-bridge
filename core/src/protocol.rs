@@ -17,9 +17,11 @@ pub mod button {
     // Internal representation only: these do not belong in the HID wire word.
     pub const ZL: u16 = 1 << 12;
     pub const ZR: u16 = 1 << 13;
+    pub const HOME: u16 = 1 << 14;
+    pub const ROSALINA: u16 = L | DOWN | SELECT;
 
     /// Every name in wire-word bit order, for readable logging.
-    const NAMES: [(u16, &str); 14] = [
+    const NAMES: [(u16, &str); 15] = [
         (A, "A"),
         (B, "B"),
         (SELECT, "Select"),
@@ -34,6 +36,7 @@ pub mod button {
         (Y, "Y"),
         (ZL, "ZL"),
         (ZR, "ZR"),
+        (HOME, "Home"),
     ];
 
     /// Write pressed button names into `f`, joined by `+`, or `"none"`.
@@ -101,7 +104,7 @@ impl Input {
             0x0200_0000, // Touch released.
             circle,
             0x81 | ir | (rotate(x + y) << 16) | (rotate(y - x) << 24),
-            0, // Home / Power intentionally unmapped.
+            u32::from(self.buttons & button::HOME != 0), // HOME only; never POWER.
         ];
         let mut packet = [0; 20];
         for (chunk, word) in packet.chunks_exact_mut(4).zip(words) {
@@ -197,6 +200,32 @@ mod tests {
         }
     }
     #[test]
+    fn home_press_hold_release_is_only_in_special_word() {
+        let home = Input {
+            buttons: button::HOME,
+            ..Input::NEUTRAL
+        };
+        let mut expected = Input::NEUTRAL.encode();
+        expected[16] = 1;
+        assert_eq!(home.encode(), expected);
+        assert_eq!(word(Input::NEUTRAL, 4), 0); // Release/disconnect.
+        assert_eq!(
+            render(&home.describe()),
+            "buttons=Home circle=(0, 0) cstick=(0, 0)"
+        );
+    }
+
+    #[test]
+    fn rosalina_chord_is_active_low_without_system_actions() {
+        let share = Input {
+            buttons: button::ROSALINA,
+            ..Input::NEUTRAL
+        };
+        assert_eq!(word(share, 0), 0x0d7b); // L + Down + Select pressed.
+        assert_eq!(word(share, 4), 0);
+    }
+
+    #[test]
     fn circle_endpoints() {
         assert_eq!(
             word(
@@ -248,7 +277,7 @@ mod tests {
             ..Input::NEUTRAL
         };
         assert_eq!(word(p, 0), 0);
-        assert_eq!(word(p, 4), 0);
+        assert_eq!(word(p, 4), 1);
     }
     #[test]
     fn describe_reports_names_and_axes() {

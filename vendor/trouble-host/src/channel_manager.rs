@@ -2,9 +2,9 @@ use core::cell::RefCell;
 use core::future::poll_fn;
 use core::task::{Context, Poll};
 
-use bt_hci::controller::{blocking, Controller};
-use bt_hci::param::ConnHandle;
 use bt_hci::FromHciBytes;
+use bt_hci::controller::{Controller, blocking};
+use bt_hci::param::ConnHandle;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::waitqueue::WakerRegistration;
@@ -12,16 +12,16 @@ use embassy_sync::waitqueue::WakerRegistration;
 use crate::connection_manager::ConnectionManager;
 use crate::cursor::WriteCursor;
 use crate::host::BleHost;
+use crate::l2cap::L2capChannel;
 #[cfg(not(feature = "l2cap-sdu-reassembly-optimization"))]
 use crate::l2cap::sar::PacketReassembly;
-use crate::l2cap::L2capChannel;
 use crate::pdu::{Pdu, Sdu};
 use crate::prelude::{ConnectionEvent, L2capChannelConfig};
 use crate::types::l2cap::{
     CommandRejectRes, ConnParamUpdateReq, ConnParamUpdateRes, DisconnectionReq, DisconnectionRes, L2capSignalCode,
     L2capSignalHeader, LeCreditConnReq, LeCreditConnRes, LeCreditConnResultCode, LeCreditFlowInd,
 };
-use crate::{config, BleHostError, Error, PacketPool};
+use crate::{BleHostError, Error, PacketPool, config};
 
 const BASE_ID: u16 = 0x40;
 
@@ -480,8 +480,9 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                 let _ = manager.post_handle_event(
                     conn,
                     ConnectionEvent::RequestConnectionParams {
+                        l2cap_identifier: Some(header.identifier),
                         min_connection_interval: Duration::from_micros(interval_min.as_micros()),
-                        max_connection_interval: Duration::from_micros(interval_min.as_micros()),
+                        max_connection_interval: Duration::from_micros(interva_max.as_micros()),
                         max_latency: req.latency,
                         supervision_timeout: Duration::from_micros(timeout.as_micros()),
                     },
@@ -556,9 +557,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                 ChannelState::Connected if storage.peer_cid == req.cid && Some(conn) == storage.conn => {
                     trace!(
                         "[l2cap][handle_credit_flow][cid = {}] {} += {} credits",
-                        req.cid,
-                        storage.peer_credits,
-                        req.credits
+                        req.cid, storage.peer_credits, req.credits
                     );
                     storage.peer_credits = storage.peer_credits.saturating_add(req.credits);
                     storage.credit_waker.wake();
@@ -745,17 +744,6 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         handle: ConnHandle,
         host: &BleHost<'d, T, P>,
         param: &ConnParamUpdateReq,
-    ) -> Result<(), BleHostError<T::Error>> {
-        let identifier = self.next_request_id();
-        let mut tx = [0; 16];
-        host.l2cap_signal(handle, identifier, param, &mut tx[..]).await
-    }
-
-    pub(crate) async fn send_conn_param_update_res<T: Controller>(
-        &self,
-        handle: ConnHandle,
-        host: &BleHost<'d, T, P>,
-        param: &ConnParamUpdateRes,
     ) -> Result<(), BleHostError<T::Error>> {
         let identifier = self.next_request_id();
         let mut tx = [0; 16];
@@ -1245,9 +1233,9 @@ mod tests {
     use bt_hci::param::{AddrKind, BdAddr, LeConnRole, Status};
 
     use super::*;
+    use crate::HostResources;
     use crate::mock_controller::MockController;
     use crate::prelude::DefaultPacketPool;
-    use crate::HostResources;
 
     #[test]
     fn channel_refcount() {

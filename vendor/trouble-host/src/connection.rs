@@ -1,15 +1,12 @@
 //! BLE connection.
 
+#[cfg(feature = "connection-params-update")]
+use bt_hci::cmd::le::LeRemoteConnectionParameterRequestReply;
 use bt_hci::cmd::le::{LeConnUpdate, LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
 use bt_hci::cmd::status::ReadRssi;
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use bt_hci::param::{
     AddrKind, AllPhys, BdAddr, ConnHandle, DisconnectReason, LeConnRole, PhyKind, PhyMask, PhyOptions, Status,
-};
-#[cfg(feature = "connection-params-update")]
-use bt_hci::{
-    cmd::le::{LeRemoteConnectionParameterRequestNegativeReply, LeRemoteConnectionParameterRequestReply},
-    param::RemoteConnectionParamsRejectReason,
 };
 #[cfg(feature = "gatt")]
 use embassy_sync::blocking_mutex::raw::RawMutex;
@@ -25,7 +22,7 @@ use crate::prelude::{AttributeServer, GattConnection};
 use crate::security_manager::{BondInformation, PassKey};
 #[cfg(feature = "connection-params-update")]
 use crate::types::l2cap::{ConnParamUpdateReq, ConnParamUpdateRes};
-use crate::{bt_hci_duration, BleHostError, Error, Identity, PacketPool, Stack};
+use crate::{BleHostError, Error, Identity, PacketPool, Stack, bt_hci_duration};
 
 /// Security level of a connection
 ///
@@ -171,6 +168,8 @@ pub enum ConnectionEvent {
     /// If connection parameter update procedure is supported, the [`Connection::accept_connection_params()`] should be called
     /// to respond to the request.
     RequestConnectionParams {
+        /// None for a Link Layer/HCI request, Some(id) for an L2CAP request.
+        l2cap_identifier: Option<u8>,
         /// Minimum connection interval.
         min_connection_interval: Duration,
         /// Maximum connection interval.
@@ -500,124 +499,46 @@ impl<'stack, P: PacketPool> Connection<'stack, P> {
         Ok(())
     }
 
+    /// Reply on the transport that delivered the parameter request.
+    /// HCI remote requests must be answered directly, without starting a
+    /// conflicting LE Connection Update. L2CAP replies echo the peer's ID.
     #[cfg(feature = "connection-params-update")]
-    /// Respond to updated parameters.
-    ///
-    /// This should only be called if a request to update the connection parameters was received.
     pub async fn accept_connection_params<T>(
         &self,
         stack: &Stack<'_, T, P>,
         params: &ConnectParams,
+        l2cap_identifier: Option<u8>,
     ) -> Result<(), BleHostError<T::Error>>
     where
-        T: ControllerCmdAsync<LeConnUpdate>
-            + ControllerCmdSync<LeReadLocalSupportedFeatures>
-            + ControllerCmdAsync<LeRemoteConnectionParameterRequestReply>
-            + ControllerCmdAsync<LeRemoteConnectionParameterRequestNegativeReply>,
+        T: ControllerCmdAsync<LeConnUpdate> + ControllerCmdSync<LeRemoteConnectionParameterRequestReply>,
     {
         let handle = self.handle();
-        if self.role() == LeConnRole::Central {
-            let features = stack.host.command(LeReadLocalSupportedFeatures::new()).await?;
-            match stack.host.async_command(into_le_conn_update(handle, params)).await {
-                Ok(_) => {
-                    if features.supports_conn_parameters_request_procedure() {
-                        let interval_min: bt_hci::param::Duration<1_250> =
-                            bt_hci_duration(params.min_connection_interval);
-                        let interval_max: bt_hci::param::Duration<1_250> =
-                            bt_hci_duration(params.max_connection_interval);
-                        let timeout: bt_hci::param::Duration<10_000> = bt_hci_duration(params.supervision_timeout);
-                        if let Err(e) = stack
-                            .host
-                            .async_command(LeRemoteConnectionParameterRequestReply::new(
-                                handle,
-                                interval_min,
-                                interval_max,
-                                params.max_latency,
-                                timeout,
-                                bt_hci_duration(params.min_event_length),
-                                bt_hci_duration(params.max_event_length),
-                            ))
-                            .await
-                        {
-                            return Err(e);
-                        }
-                    } else {
-                        // Use L2CAP signaling to update connection parameters
-                        info!(
-                            "Connection parameters request procedure not supported, using l2cap connection parameter update res instead"
-                        );
-                        let param = ConnParamUpdateRes { result: 0 };
-                        stack.host.send_conn_param_update_res(handle, &param).await?;
-                    }
-                    Ok(())
-                }
-                Err(BleHostError::BleHost(crate::Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {
-                    Err(crate::Error::Disconnected.into())
-                }
-                Err(e) => {
-                    info!("Connection parameters request procedure failed");
-                    if features.supports_conn_parameters_request_procedure() {
-                        stack
-                            .host
-                            .async_command(LeRemoteConnectionParameterRequestNegativeReply::new(
-                                handle,
-                                RemoteConnectionParamsRejectReason::UnacceptableConnParameters,
-                            ))
-                            .await?;
-                    } else {
-                        let param = ConnParamUpdateRes { result: 1 };
-                        stack.host.send_conn_param_update_res(handle, &param).await?;
-                    }
-                    Err(e)
-                }
-            }
+        if self.role() != LeConnRole::Central {
+            return Err(crate::Error::NotSupported.into());
+        }
+        if let Some(identifier) = l2cap_identifier {
+            let result = stack.host.async_command(into_le_conn_update(handle, params)).await;
+            let reply = ConnParamUpdateRes {
+                result: if result.is_ok() { 0 } else { 1 },
+            };
+            let mut tx = [0; 16];
+            stack.host.l2cap_signal(handle, identifier, &reply, &mut tx).await?;
+            result?;
         } else {
-            Err(crate::Error::NotSupported.into())
+            stack
+                .host
+                .command(LeRemoteConnectionParameterRequestReply::new(
+                    handle,
+                    bt_hci_duration(params.min_connection_interval),
+                    bt_hci_duration(params.max_connection_interval),
+                    params.max_latency,
+                    bt_hci_duration(params.supervision_timeout),
+                    bt_hci_duration(params.min_event_length),
+                    bt_hci_duration(params.max_event_length),
+                ))
+                .await?;
         }
-    }
-
-    /// Respond to a connection parameter update request, falling back to the
-    /// L2CAP signaling channel when the controller rejects `LeConnUpdate`.
-    ///
-    /// The ESP32-C3 controller answers `LeConnUpdate` with `Command Disallowed`
-    /// on some firmware builds. Upstream treats that as a hard failure and
-    /// returns before the peer has been answered, so the controller never
-    /// receives a response to its request and eventually drops the link
-    /// (`Remote User Terminated Connection`). A peripheral never has to reply
-    /// with `LeConnUpdate` for this request anyway; replying over L2CAP
-    /// signalling is the portable path and is accepted by every controller.
-    ///
-    /// Returns `Ok` if either path succeeded so the caller does not treat a
-    /// recovered request as a session failure.
-    #[cfg(feature = "connection-params-update")]
-    pub async fn accept_connection_params_or_l2cap<T>(
-        &self,
-        stack: &Stack<'_, T, P>,
-        params: &ConnectParams,
-    ) -> Result<(), BleHostError<T::Error>>
-    where
-        T: ControllerCmdAsync<LeConnUpdate>
-            + ControllerCmdSync<LeReadLocalSupportedFeatures>
-            + ControllerCmdAsync<LeRemoteConnectionParameterRequestReply>
-            + ControllerCmdAsync<LeRemoteConnectionParameterRequestNegativeReply>,
-    {
-        match self.accept_connection_params(stack, params).await {
-            Ok(()) => Ok(()),
-            Err(BleHostError::BleHost(crate::Error::Disconnected)) => {
-                Err(BleHostError::BleHost(crate::Error::Disconnected))
-            }
-            Err(e) => {
-                // `accept_connection_params` may already have replied via the
-                // HCI request procedure. Answering again over L2CAP is safe and
-                // idempotent from the peripheral's point of view, and it covers
-                // the case where the earlier attempt bailed out before replying.
-                warn!("LeConnUpdate rejected ({e:?}); answering over L2CAP instead");
-                let handle = self.handle();
-                let param = ConnParamUpdateRes { result: 0 };
-                stack.host.send_conn_param_update_res(handle, &param).await?;
-                Ok(())
-            }
-        }
+        Ok(())
     }
 
     /// Transform BLE connection into a `GattConnection`

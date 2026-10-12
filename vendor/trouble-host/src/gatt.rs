@@ -59,6 +59,8 @@ pub enum GattConnectionEvent<'stack, 'server, P: PacketPool> {
     },
     /// A request to change the connection parameters.
     RequestConnectionParams {
+        /// Original L2CAP identifier, or None for a Link Layer request.
+        l2cap_identifier: Option<u8>,
         /// Minimum connection interval.
         min_connection_interval: Duration,
         /// Maximum connection interval.
@@ -175,11 +177,13 @@ impl<'stack, 'server, P: PacketPool> GattConnection<'stack, 'server, P> {
                     supervision_timeout,
                 },
                 ConnectionEvent::RequestConnectionParams {
+                    l2cap_identifier,
                     min_connection_interval,
                     max_connection_interval,
                     max_latency,
                     supervision_timeout,
                 } => GattConnectionEvent::RequestConnectionParams {
+                    l2cap_identifier,
                     min_connection_interval,
                     max_connection_interval,
                     max_latency,

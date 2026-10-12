@@ -10,3 +10,5 @@
 /hardware/*.bin
 
 .DS_Store
+__pycache__/
+/vendor/*/target/

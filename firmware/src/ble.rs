@@ -1,5 +1,6 @@
-//! HOGP central. Bonds live in RAM for this boot; use pairing mode after reboot.
+//! HOGP central with fresh non-bondable pairing per session.
 use bridge_core::{
+    gamepad::State,
     hid::{ReportMap, advertises_gamepad},
     protocol::Input,
 };
@@ -17,15 +18,12 @@ type Controller = ExternalController<BleConnector<'static>, 1>;
 type BleStack<'a> = Stack<'a, Controller, DefaultPacketPool>;
 type Client<'a> = GattClient<'a, Controller, DefaultPacketPool, 4>;
 
-/// How often to refresh the controller while it sends no input reports.
-/// Must stay well inside `SUPERVISION_TIMEOUT`, otherwise the link drops
-/// before the first keepalive is ever written.
+/// Periodic zero-rumble output retained during stability diagnosis.
+/// BLE Link Layer supervision does not require application-level traffic.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Supervision timeout requested at connect time.
 const SUPERVISION_TIMEOUT: Duration = Duration::from_secs(5);
-/// Xbox output Report selecting all four actuators at zero power. A zero
-/// selection mask is ignored by controller firmware, which then treats the
-/// write as no host activity and eventually drops the link.
+/// Xbox output report selecting all actuators at zero power.
 const KEEPALIVE_REPORT: [u8; 8] = [0x0f, 0, 0, 0, 0, 0, 0, 0];
 
 /// One rumble note: motor magnitude 0..=100 and length in ms.
@@ -48,6 +46,12 @@ pub fn input() -> Input {
 }
 fn publish(input: Input) {
     INPUT.lock(|s| s.set(input));
+}
+
+fn publish_gamepad(state: State) -> Input {
+    let mapped = crate::config::MAPPING.apply(state);
+    publish(mapped);
+    mapped
 }
 
 struct Advertisements;
@@ -202,6 +206,7 @@ async fn events(stack: &BleStack<'_>, connection: &Connection<'_, DefaultPacketP
                 }
             }
             ConnectionEvent::RequestConnectionParams {
+                l2cap_identifier,
                 min_connection_interval,
                 max_connection_interval,
                 max_latency,
@@ -214,17 +219,32 @@ async fn events(stack: &BleStack<'_>, connection: &Connection<'_, DefaultPacketP
                     supervision_timeout,
                     ..Default::default()
                 };
-                // The controller asks to change connection parameters shortly after
-                // pairing. On the ESP32-C3 that request is answered over L2CAP,
-                // because LeConnUpdate is rejected with `Command Disallowed`.
-                // Answering matters: an unanswered request makes the controller
-                // drop the link about a minute later.
-                if let Err(e) = connection
-                    .accept_connection_params_or_l2cap(stack, &params)
-                    .await
+                log::info!(
+                    "parameter request: {:?}, L2CAP id={:?}",
+                    params,
+                    l2cap_identifier
+                );
+                match with_timeout(
+                    Duration::from_secs(3),
+                    connection.accept_connection_params(stack, &params, l2cap_identifier),
+                )
+                .await
                 {
-                    log::warn!("connection parameters {:?}", e);
+                    Ok(Ok(())) => log::info!("parameter request accepted"),
+                    result => log::warn!("parameter response failed: {:?}", result),
                 }
+            }
+            ConnectionEvent::ConnectionParamsUpdated {
+                conn_interval,
+                peripheral_latency,
+                supervision_timeout,
+            } => {
+                log::info!(
+                    "parameters applied: interval={:?}, latency={}, timeout={:?}",
+                    conn_interval,
+                    peripheral_latency,
+                    supervision_timeout
+                );
             }
             _ => {}
         }
@@ -308,7 +328,7 @@ async fn connect_buzz(
             Either::First(_) => break,
             Either::Second(packet) => {
                 if let Ok(state) = map.decode(packet.as_ref()) {
-                    publish(state);
+                    publish_gamepad(state);
                 }
             }
         }
@@ -420,6 +440,7 @@ async fn reports(client: &Client<'_>) -> Result<(), &'static str> {
     })
     .await
     .map_err(|_| "HID discovery timeout")??;
+    let session_start = Instant::now();
     let mut reports = 0u32;
     let mut last_state: Option<Input> = None;
     let mut next_report_log = Instant::now() + Duration::from_secs(10);
@@ -435,11 +456,8 @@ async fn reports(client: &Client<'_>) -> Result<(), &'static str> {
         map.report_id,
         characteristic.handle
     );
-    // An Xbox controller stops sending input reports while nothing changes and
-    // drops the link on a supervision timeout unless the host writes to its
-    // writable output Report. Zero the actuators rather than selecting none:
-    // Xbox firmware ignores a zero selection mask and does not count it as
-    // host activity. Without this the link dies seconds after subscribing.
+    // Retain the existing periodic output for this controlled parameter-reply
+    // experiment; do not confuse application inactivity with LL supervision.
     let keepalive = client
         .hid_output_report(&service)
         .await
@@ -482,13 +500,22 @@ async fn reports(client: &Client<'_>) -> Result<(), &'static str> {
                 }
                 next_keepalive = Instant::now() + KEEPALIVE_INTERVAL;
                 keepalives += 1;
-                log::debug!("keepalive {} sent", keepalives);
+                if Instant::now() >= next_report_log {
+                    log::info!(
+                        "BLE health: uptime_s={}, reports={}, keepalives={}",
+                        session_start.elapsed().as_secs(),
+                        reports,
+                        keepalives
+                    );
+                    next_report_log = Instant::now() + Duration::from_secs(10);
+                }
             }
             Either::Second(packet) => {
                 let bytes = packet.as_ref();
                 match map.decode(bytes) {
                     Ok(state) => {
-                        publish(state);
+                        let source = state;
+                        let state = publish_gamepad(source);
                         reports += 1;
                         // Log only on change. Reports arrive far faster than a
                         // human changes state, so logging every one would bury
@@ -498,14 +525,20 @@ async fn reports(client: &Client<'_>) -> Result<(), &'static str> {
                             // names are only correct if usage numbering matches
                             // the physical layout, which HID does not guarantee.
                             log::info!(
-                                "input: {} raw=0x{:04x}",
+                                "input: {} raw=0x{:04x} xbox={:?}",
                                 state.describe(),
-                                map.raw_buttons(bytes)
+                                map.raw_buttons(bytes),
+                                source
                             );
                             last_state = Some(state);
                         }
                         if Instant::now() >= next_report_log {
-                            log::debug!("HID reports received: {}", reports);
+                            log::info!(
+                                "BLE health: uptime_s={}, reports={}, keepalives={}",
+                                session_start.elapsed().as_secs(),
+                                reports,
+                                keepalives
+                            );
                             next_report_log = Instant::now() + Duration::from_secs(10);
                         }
                     }

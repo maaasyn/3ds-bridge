@@ -1,35 +1,24 @@
 [tasks.log]
-description = "Capture firmware serial logs to logs/latest.log"
+description = "Stream USB logs to /tmp/3ds-bridge/device.log (bounded rotation)"
 run = "./tools/log.sh"
 
-[tasks.log-stop]
-description = "Stop the background log capture"
-run = "./tools/log.sh --stop"
-
-[tasks.log-follow]
-description = "Capture and tail logs/latest.log"
-run = "./tools/log.sh --follow"
-
-[tasks.log-clear]
-description = "Start a fresh logs/latest.log"
-run = "./tools/log.sh --clear"
-
 [tasks.build]
-description = "Build the firmware in release mode"
-run = "cargo +stable build --release --locked --offline --manifest-path firmware/Cargo.toml"
+description = "Build release firmware for ESP32-C3"
+dir = "firmware"
+run = "cargo +stable build --release --locked --offline"
 
 [tasks.flash]
-description = "Flash the firmware to the board"
-run = "cargo +stable build --release --locked --offline --manifest-path firmware/Cargo.toml && espflash flash --port ${PORT:-/dev/cu.usbmodem1101} firmware/target/riscv32imc-unknown-none-elf/release/three-ds-bridge"
+description = "Build and flash; stop the serial logger first"
+depends = ["build"]
+run = "espflash flash --port ${PORT:-/dev/cu.usbmodem1101} firmware/target/riscv32imc-unknown-none-elf/release/three-ds-bridge"
 
 [tasks.test]
-description = "Run the host test suite and lints"
+description = "Check formatting, host tests and host/firmware lints"
 run = [
   "cargo fmt --all --check",
   "cargo clippy --offline --all-targets -- -D warnings",
   "cargo test --offline",
+  "cargo test --manifest-path vendor/bt-hci/Cargo.toml --lib --locked --offline",
+  "python3 -m unittest discover -s tools -p 'test_*.py'",
+  "cd firmware && cargo fmt --all --check && cargo clippy --locked --offline --all-targets -- -D warnings",
 ]
-
-[tasks.clean]
-description = "Remove build artifacts"
-run = "cargo clean --manifest-path firmware/Cargo.toml && cargo clean"

@@ -6,5 +6,5 @@ runner = "espflash flash --monitor --chip esp32c3"
 rustflags = ["-C", "link-arg=-Tlinkall.x", "-C", "force-frame-pointers=yes"]
 
 [env]
-ESP_LOG = "debug"
+ESP_LOG = "info"
 

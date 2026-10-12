@@ -21,7 +21,7 @@ Each UDP datagram is five little-endian u32s, addressed to port 4950:
 | 4 | Released touch: `0x02000000` |
 | 8 | Circle X in bits 0–11, Y in bits 12–23; neutral `0x007ff7ff` |
 | 12 | CPP magic `0x81`; ZR bit 9; ZL bit 10; rotated X byte 2, Y byte 3 |
-| 16 | Interface buttons, zero in this application |
+| 16 | Special buttons: bit 0 HOME; POWER bits 1 and 2 always zero |
 
 Circle travel uses ±1488 around 2048 except the canonical neutral. C-stick
 coordinates are biased by 128 after rotation by 45° and scaled by 127. The
@@ -83,10 +83,12 @@ output 34). When it also received zero notifications, the fault was below our
 code. Two independent implementations failing identically was the evidence that
 settled the question.
 
-**bt-hci needed a real fix, not a version bump.** The controller's LE Connection
-Parameter Update request panicked `bt-hci 0.6.0`: it issues `LeConnUpdate` with
-a zero-length buffer while the ESP32-C3 returns 2 bytes. Under `panic = "abort"`
-this kills the board. Vendored and patched; see `vendor/bt-hci/BRIDGE-PATCH.md`.
+**bt-hci required command-definition and bounds fixes.** Parameter handling
+exposed a zero-length response-buffer panic. The original attribution to
+`LeConnUpdate` was not established by opcode evidence. Current inspection shows
+the Remote Connection Parameter Request Reply commands were incorrectly declared
+asynchronous despite returning Command Complete with a connection handle.
+See `vendor/bt-hci/BRIDGE-PATCH.md` and the current validation record.
 
 **Two causes of silence, neither in software.** The XIAO external antenna is
 separate and mandatory: without it the radio sits at -90 to -102 dBm versus
@@ -99,24 +101,10 @@ shorten the BLE supervision timeout would have reduced link tolerance and made
 the periodic disconnects worse. It was not applied. Recommendations should be
 checked against logs rather than taken on authority.
 
-## What remains blocked
+## Current open verification
 
-The original text, retained because the reasoning still applies and the
-question has since been answered on hardware:
-
-
-
-No evidence was found that the overall bare-metal architecture is impossible:
-esp-radio exposes ESP32-C3 Wi-Fi/BLE/coex features; TrouBLE advertises a central
-role and a GATT client. However, full pinned GATT descriptor discovery, security
-and reconnection API verification could not be completed. Repeated retrieval of
-the 0.4.0 source and detailed pages failed. Newer GATT docs expose characteristic
-lookup by UUID; that alone is insufficient for selecting among multiple HID
-Report characteristics. Actual source inspection is required before deciding
-whether a small Rust-only TrouBLE extension is necessary.
-
-Alternatives within bare-metal Rust include patching TrouBLE's ATT/GATT client
-to expose descriptor enumeration or selecting another mutually compatible
-released radio/host pair. Neither justifies switching to ESP-IDF or treating
-the first Report characteristic as input. No such patch or alternative has
-been validated here.
+All pinned sources are now available and the combined stack compiles and runs.
+Descriptor discovery is implemented in the vendored TrouBLE extension. Current
+uncertainties are physical mapping verification on the newly flashed firmware,
+ten-minute sustained-input stability, and the untested 3DS network leg. See
+[validation](validation.md); source availability is no longer a blocker.

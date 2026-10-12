@@ -1,5 +1,5 @@
 [workspace]
 members = ["core"]
-exclude = ["firmware"]
+exclude = ["firmware", "vendor/bt-hci", "vendor/trouble-host"]
 resolver = "2"
 

@@ -3,3 +3,7 @@
 
 pub mod hid;
 pub mod protocol;
+
+pub mod dhcp;
+pub mod gamepad;
+pub mod remap;

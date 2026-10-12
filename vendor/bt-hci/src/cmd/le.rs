@@ -8,7 +8,7 @@ use crate::param::{
     PeriodicAdvProps, PhyKind, PhyMask, PhyOptions, PhyParams, PrivacyMode, RemoteConnectionParamsRejectReason,
     ScanningFilterPolicy, ScanningPhy, SwitchingSamplingRates, SyncHandle,
 };
-use crate::{cmd, WriteHci};
+use crate::{WriteHci, cmd};
 
 cmd! {
     /// LE Set Event Mask command [📖](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host-controller-interface/host-controller-interface-functional-specification.html#UUID-8d6890a5-79b9-ba8a-2079-4efa3128263c)
@@ -275,6 +275,7 @@ cmd! {
             min_ce_length: Duration<625>,
             max_ce_length: Duration<625>,
         }
+        Return = ConnHandle;
     }
 }
 
@@ -285,6 +286,7 @@ cmd! {
             handle: ConnHandle,
             reason: RemoteConnectionParamsRejectReason,
         }
+        Return = ConnHandle;
     }
 }
 
@@ -1283,5 +1285,21 @@ cmd! {
             bit_value: u8,
         }
         Return = ();
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use crate::cmd::{CmdReturnBuf, SyncCmd};
+
+    #[test]
+    fn remote_parameter_replies_allocate_connection_handle_return() {
+        fn check<C: SyncCmd<Return = ConnHandle>>() {
+            let bytes = C::ReturnBuf::new();
+            assert_eq!(bytes.as_ref().len(), 2);
+        }
+        check::<LeRemoteConnectionParameterRequestReply>();
+        check::<LeRemoteConnectionParameterRequestNegativeReply>();
     }
 }

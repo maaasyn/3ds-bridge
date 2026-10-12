@@ -1,7 +1,7 @@
 //! Bounded HID short-item parser for one gamepad input report (HOGP payloads have
 //! no leading report ID). Arrays, relative controls and multiple input IDs are
 //! rejected. Unknown vendor fields are skipped while preserving bit offsets.
-use crate::protocol::{Input, button};
+use crate::gamepad::{Button, State};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -41,59 +41,25 @@ pub struct ReportMap {
     pub report_id: u8,
 }
 
-/// Mapping from HID Button-page usage number to a 3DS button bit.
-///
-/// Indexed by `usage - 1`, so entry N describes usage N+1.
-///
-/// This is the layout of an Xbox Wireless Controller (Model 1914), verified
-/// against its Report Map and a known-good third-party decoder. It is *not* the
-/// conventional usage order: usages 3, 6, 9 and 10 are unassigned, which shifts
-/// everything after them. A table assuming `1 B, 2 A, 3 Y, 4 X, 5 L, ...`
-/// renders the Y button (usage 5) as L.
-///
-/// | Usage | Bit | Controller  | 3DS |
-/// |-------|-----|-------------|-----|
-/// | 1     | 104 | A           | A   |
-/// | 2     | 105 | B           | B   |
-/// | 3     | 106 | unassigned  | --  |
-/// | 4     | 107 | X           | X   |
-/// | 5     | 108 | Y           | Y   |
-/// | 6     | 109 | unassigned  | --  |
-/// | 7     | 110 | LB (L1)     | L   |
-/// | 8     | 111 | RB (R1)     | R   |
-/// | 9     | 112 | unassigned  | --  |
-/// | 10    | 113 | unassigned  | --  |
-/// | 11    | 114 | View        | SELECT |
-/// | 12    | 115 | Menu        | START |
-/// | 13    | 116 | Xbox/Guide  | --  |
-/// | 14    | 117 | LSB click   | --  |
-/// | 15    | 118 | RSB click   | --  |
-///
-/// Analog triggers are *not* in this table; they arrive on the Simulation page
-/// and are thresholded into ZL/ZR separately. See [`ReportMap::decode`].
-pub const BUTTONS: [u16; 15] = [
-    button::A,      // 1  A
-    button::B,      // 2  B
-    0,              // 3  unassigned
-    button::X,      // 4  X
-    button::Y,      // 5  Y
-    0,              // 6  unassigned
-    button::L,      // 7  LB / L1
-    button::R,      // 8  RB / R1
-    0,              // 9  unassigned
-    0,              // 10 unassigned
-    button::SELECT, // 11 View
-    button::START,  // 12 Menu
-    0,              // 13 Guide
-    0,              // 14 LSB click
-    0,              // 15 RSB click
+/// Xbox HID Button usages, decoded to physical controls only.
+const BUTTONS: [u16; 16] = [
+    Button::A.mask(),
+    Button::B.mask(),
+    0,
+    Button::X.mask(),
+    Button::Y.mask(),
+    0,
+    Button::Lb.mask(),
+    Button::Rb.mask(),
+    0,
+    0,
+    Button::View.mask(),
+    Button::Menu.mask(),
+    Button::Guide.mask(),
+    Button::LeftStick.mask(),
+    Button::RightStick.mask(),
+    0,
 ];
-
-/// Analog trigger values below this percentage of full scale are treated as
-/// released. The controller reports a 10-bit axis over 0..1023, so a resting
-/// trigger sits at 0 and a light touch produces small nonzero values. 25% keeps
-/// the shoulder responsive without firing on drift or a bumped controller.
-const TRIGGER_THRESHOLD_PERCENT: i32 = 25;
 
 impl ReportMap {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
@@ -227,6 +193,7 @@ impl ReportMap {
                             // skipped but still advance the bit offset.
                             if page == 9
                                 || page == 2
+                                || (page == 0x0c && usage == 0x00b2)
                                 || (page == 1 && matches!(usage,0x30..=0x35|0x39|0x90..=0x93))
                             {
                                 if g.min >= g.max || g.size > 16 {
@@ -284,6 +251,9 @@ impl ReportMap {
     /// rather than assumed, since HID usage numbering is not standardised
     /// across controllers.
     pub fn raw_buttons(&self, payload: &[u8]) -> u16 {
+        let Ok(payload) = self.payload(payload) else {
+            return 0;
+        };
         let mut mask = 0u16;
         for f in &self.fields[..self.count] {
             if f.page != 9 || f.size != 1 || !(1..=16).contains(&f.usage) {
@@ -299,18 +269,24 @@ impl ReportMap {
         mask
     }
 
-    pub fn decode(&self, payload: &[u8]) -> Result<Input, Error> {
-        // Under HOGP a Report characteristic carrying a Report Reference
-        // descriptor prepends the Report ID to notification values, but not to
-        // the value returned by a Read Request. The same parser therefore sees
-        // both shapes, so accept the ID-prefixed form and verify the ID matches
-        // the one this map selected.
-        let payload = match payload.len() {
-            n if n == self.report_len() => payload,
-            n if n == self.report_len() + 1 && payload[0] == self.report_id => &payload[1..],
-            _ => return Err(Error::ShortReport),
-        };
-        let mut out = Input::NEUTRAL;
+    // HOGP normally omits the ID. Accept the observed extra-ID form only
+    // when length and ID both match; use the same framing for diagnostics.
+    fn payload<'a>(&self, payload: &'a [u8]) -> Result<&'a [u8], Error> {
+        match payload.len() {
+            n if n == self.report_len() => Ok(payload),
+            n if self.report_id != 0
+                && n == self.report_len() + 1
+                && payload[0] == self.report_id =>
+            {
+                Ok(&payload[1..])
+            }
+            _ => Err(Error::ShortReport),
+        }
+    }
+
+    pub fn decode(&self, payload: &[u8]) -> Result<State, Error> {
+        let payload = self.payload(payload)?;
+        let mut out = State::NEUTRAL;
         let rx_ry = self.fields[..self.count]
             .iter()
             .any(|f| f.page == 1 && f.usage == 0x33)
@@ -334,44 +310,41 @@ impl ReportMap {
                 }
                 continue;
             }
-            // Simulation page carries the analog triggers: Brake (0xC5) is LT and
-            // Throttle (0xC4) is RT. The 3DS shoulders are digital, so a press
-            // past the threshold becomes ZL/ZR. The controller reports these on
-            // the Button page too, but only as a coarse digital bit.
             if f.page == 2 {
-                // These are unipolar axes over 0..max, so compare against the raw
-                // scale. `normalize` is for signed bipolar sticks: it rebases to
-                // centre at 0 and applies a dead zone, which would map a resting
-                // trigger to the opposite extreme.
-                let span = (f.max - f.min).max(1);
-                let depth = ((value - f.min) * 100 / span).clamp(0, 100);
-                if depth >= TRIGGER_THRESHOLD_PERCENT {
-                    match f.usage {
-                        0xC5 => out.buttons |= button::ZL,
-                        0xC4 => out.buttons |= button::ZR,
-                        _ => {}
-                    }
+                let span = i64::from(f.max) - i64::from(f.min);
+                let value = i64::from(value.clamp(f.min, f.max)) - i64::from(f.min);
+                let travel = (value * 65535 / span) as u16;
+                match f.usage {
+                    0xc5 => out.triggers[0] = travel,
+                    0xc4 => out.triggers[1] = travel,
+                    _ => {}
+                }
+                continue;
+            }
+            if f.page == 0x0c {
+                if f.usage == 0x00b2 && value != 0 {
+                    out.buttons |= Button::Share.mask();
                 }
                 continue;
             }
             let axis = normalize(value, f.min, f.max);
             match f.usage {
-                0x30 => out.circle[0] = axis,
-                0x31 => out.circle[1] = -axis,
-                0x33 if rx_ry => out.cstick[0] = axis,
-                0x34 if rx_ry => out.cstick[1] = -axis,
-                0x32 if !rx_ry => out.cstick[0] = axis,
-                0x35 if !rx_ry => out.cstick[1] = -axis,
+                0x30 => out.left[0] = axis,
+                0x31 => out.left[1] = -axis,
+                0x33 if rx_ry => out.right[0] = axis,
+                0x34 if rx_ry => out.right[1] = -axis,
+                0x32 if !rx_ry => out.right[0] = axis,
+                0x35 if !rx_ry => out.right[1] = -axis,
                 0x39 => {
                     const HATS: [u16; 8] = [
-                        button::UP,
-                        button::UP | button::RIGHT,
-                        button::RIGHT,
-                        button::RIGHT | button::DOWN,
-                        button::DOWN,
-                        button::DOWN | button::LEFT,
-                        button::LEFT,
-                        button::LEFT | button::UP,
+                        Button::Up.mask(),
+                        Button::Up.mask() | Button::Right.mask(),
+                        Button::Right.mask(),
+                        Button::Right.mask() | Button::Down.mask(),
+                        Button::Down.mask(),
+                        Button::Down.mask() | Button::Left.mask(),
+                        Button::Left.mask(),
+                        Button::Left.mask() | Button::Up.mask(),
                     ];
                     // The device declares LogicalMin 1, so the null/centre state
                     // is reported as 0 and falls outside the declared range.
@@ -383,10 +356,10 @@ impl ReportMap {
                         out.buttons |= HATS[(value - f.min) as usize];
                     }
                 }
-                0x90 if value != 0 => out.buttons |= button::UP,
-                0x91 if value != 0 => out.buttons |= button::DOWN,
-                0x92 if value != 0 => out.buttons |= button::RIGHT,
-                0x93 if value != 0 => out.buttons |= button::LEFT,
+                0x90 if value != 0 => out.buttons |= Button::Up.mask(),
+                0x91 if value != 0 => out.buttons |= Button::Down.mask(),
+                0x92 if value != 0 => out.buttons |= Button::Right.mask(),
+                0x93 if value != 0 => out.buttons |= Button::Left.mask(),
                 _ => {}
             }
         }
@@ -397,12 +370,7 @@ impl ReportMap {
 fn normalize(value: i32, min: i32, max: i32) -> i16 {
     let span = i64::from(max) - i64::from(min);
     let v = ((i64::from(value.clamp(min, max)) - i64::from(min)) * 65534 / span - 32767) as i32;
-    // 6% axial dead zone, rescaled to retain full travel.
-    if v.abs() <= 1966 {
-        0
-    } else {
-        (v.signum() * ((v.abs() - 1966) * 32767 / (32767 - 1966))) as i16
-    }
+    v as i16
 }
 
 /// Recognize HOGP service UUID 0x1812 or HID Gamepad appearance 0x03c4.
@@ -427,6 +395,16 @@ pub fn advertises_gamepad(mut data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        protocol::{Input, button},
+        remap::Profile,
+    };
+    // Existing captured-report regressions exercise the complete default path.
+    impl ReportMap {
+        fn mapped(&self, bytes: &[u8]) -> Result<Input, Error> {
+            self.decode(bytes).map(|state| Profile::LABELS.apply(state))
+        }
+    }
     // Standard HID gamepad: 4 unsigned axes, 8-way hat + padding, 16 buttons.
     const MAP: &[u8] = &[
         0x05, 1, 0x09, 5, 0xa1, 1, 0x85, 1, 0x15, 0, 0x26, 255, 0, 0x75, 8, 0x95, 4, 0x09, 0x30,
@@ -440,7 +418,7 @@ mod tests {
         assert_eq!(map.report_id, 1);
         assert_eq!(map.report_len(), 7);
         assert_eq!(
-            map.decode(&[128, 128, 128, 128, 8, 0, 0]),
+            map.mapped(&[128, 128, 128, 128, 8, 0, 0]),
             Ok(Input::NEUTRAL)
         );
     }
@@ -448,7 +426,7 @@ mod tests {
     fn sticks_buttons_hat() {
         let p = ReportMap::parse(MAP)
             .unwrap()
-            .decode(&[255, 0, 0, 255, 1, 0xc3, 3])
+            .mapped(&[255, 0, 0, 255, 1, 0xc3, 3])
             .unwrap();
         assert_eq!(p.circle, [32767, 32767]);
         assert_eq!(p.cstick, [-32767, -32767]);
@@ -494,7 +472,7 @@ mod tests {
     fn xbox_neutral() -> [u8; 16] {
         let mut r = [0u8; 16];
         for bit in [0u16, 16, 32, 48] {
-            // 16-bit signed axis resting at 0 is the value 0x8000 in this map.
+            // 16-bit unsigned axis resting at centre is 0x8000 in this map.
             r[usize::from(bit / 8) + 1] = 0x80;
         }
         r
@@ -525,7 +503,7 @@ mod tests {
         ] {
             let mut r = xbox_neutral();
             r[13] = 1 << bit; // usages 1-8 are bits 104-111 == byte 13
-            let input = map.decode(&r).unwrap();
+            let input = map.mapped(&r).unwrap();
             assert_eq!(input.buttons, expected, "{name}");
             if bit == 4 {
                 assert_eq!(input.buttons & button::L, 0, "Y must not report as L");
@@ -542,7 +520,7 @@ mod tests {
         ] {
             let mut r = xbox_neutral();
             r[14] = 1 << bit; // usages 9-15 are bits 112-118 == byte 14
-            assert_eq!(map.decode(&r).unwrap().buttons, expected, "{name}");
+            assert_eq!(map.mapped(&r).unwrap().buttons, expected, "{name}");
         }
     }
 
@@ -558,24 +536,24 @@ mod tests {
             r
         };
 
-        assert_eq!(map.decode(&with(0, 0)).unwrap().buttons, 0, "released");
+        assert_eq!(map.mapped(&with(0, 0)).unwrap().buttons, 0, "released");
         assert_eq!(
-            map.decode(&with(100, 0)).unwrap().buttons,
+            map.mapped(&with(100, 0)).unwrap().buttons,
             0,
             "~10% is below threshold"
         );
         assert_eq!(
-            map.decode(&with(300, 0)).unwrap().buttons,
+            map.mapped(&with(300, 0)).unwrap().buttons,
             button::ZL,
             "brake at ~29% crosses threshold and is ZL"
         );
         assert_eq!(
-            map.decode(&with(0, 300)).unwrap().buttons,
+            map.mapped(&with(0, 300)).unwrap().buttons,
             button::ZR,
             "throttle at ~29% crosses threshold and is ZR"
         );
         assert_eq!(
-            map.decode(&with(1023, 1023)).unwrap().buttons,
+            map.mapped(&with(1023, 1023)).unwrap().buttons,
             button::ZL | button::ZR,
             "both fully pressed"
         );
@@ -596,7 +574,7 @@ mod tests {
         ] {
             let mut r = xbox_neutral();
             r[12] = value; // hat is bits 96-99 == low nibble of byte 12
-            assert_eq!(map.decode(&r).unwrap().buttons, expected, "hat {value}");
+            assert_eq!(map.mapped(&r).unwrap().buttons, expected, "hat {value}");
         }
     }
 
@@ -620,11 +598,95 @@ mod tests {
         assert_eq!(m.raw_buttons(&[0; 7]), 0);
     }
     #[test]
+    fn xbox_prefixed_and_bare_buttons_agree() {
+        let map = xbox_map();
+        for usage in 1..=15 {
+            let mut bare = xbox_neutral();
+            put_bits(&mut bare, 104 + usage - 1, 1, 1);
+            let mut prefixed = [1; 17];
+            prefixed[1..].copy_from_slice(&bare);
+            assert_eq!(map.mapped(&bare), map.mapped(&prefixed));
+            assert_eq!(map.raw_buttons(&prefixed), 1 << (usage - 1));
+        }
+        let m = ReportMap::parse(MAP).unwrap();
+        assert_eq!(
+            m.mapped(&[128, 128, 128, 128, 8, 0, 128]),
+            Ok(Input::NEUTRAL)
+        );
+    }
+
+    #[test]
+    fn xbox_guide_and_share_shortcuts_release_cleanly() {
+        let map = xbox_map();
+        for (bit, expected) in [(116, button::HOME), (120, button::ROSALINA)] {
+            let mut bare = xbox_neutral();
+            put_bits(&mut bare, bit, 1, 1);
+            let mut prefixed = [1; 17];
+            prefixed[1..].copy_from_slice(&bare);
+            assert_eq!(map.mapped(&bare).unwrap().buttons, expected);
+            assert_eq!(map.mapped(&bare), map.mapped(&prefixed));
+            assert_eq!(map.mapped(&xbox_neutral()).unwrap(), Input::NEUTRAL);
+        }
+        let mut both = xbox_neutral();
+        put_bits(&mut both, 116, 1, 1);
+        put_bits(&mut both, 120, 1, 1);
+        put_bits(&mut both, 104, 1, 1); // Retain an independently held A.
+        assert_eq!(
+            map.mapped(&both).unwrap().buttons,
+            button::HOME | button::ROSALINA | button::A
+        );
+    }
+
+    #[test]
+    fn xbox_decode_preserves_controls_before_remapping() {
+        let map = xbox_map();
+        let mut report = xbox_neutral();
+        report[0..2].copy_from_slice(&33768u16.to_le_bytes()); // Small movement below default dead zone.
+        put_bits(&mut report, 64, 100, 10); // Preserve light analog trigger travel.
+        put_bits(&mut report, 116, 1, 1);
+        put_bits(&mut report, 117, 1, 1);
+        put_bits(&mut report, 118, 1, 1);
+        put_bits(&mut report, 120, 1, 1);
+        let source = map.decode(&report).unwrap();
+        assert_eq!(
+            source.buttons,
+            Button::Guide.mask()
+                | Button::Share.mask()
+                | Button::LeftStick.mask()
+                | Button::RightStick.mask()
+        );
+        assert_eq!(source.triggers, [6406, 0]);
+        assert!(source.left[0] > 0);
+        let output = Profile::LABELS.apply(source);
+        assert_eq!(output.circle, [0; 2]);
+        assert_eq!(output.buttons, button::HOME | button::ROSALINA);
+    }
+
+    #[test]
+    fn xbox_trigger_threshold_boundaries_and_prefix() {
+        let map = xbox_map();
+        for (value, expected) in [
+            (0, 0),
+            (255, 0),
+            (256, button::ZL | button::ZR),
+            (1023, button::ZL | button::ZR),
+        ] {
+            let mut bare = xbox_neutral();
+            put_bits(&mut bare, 64, value, 10);
+            put_bits(&mut bare, 80, value, 10);
+            let mut prefixed = [1; 17];
+            prefixed[1..].copy_from_slice(&bare);
+            assert_eq!(map.mapped(&bare).unwrap().buttons, expected);
+            assert_eq!(map.mapped(&bare), map.mapped(&prefixed));
+        }
+    }
+
+    #[test]
     fn wrong_length_reports_rejected() {
         let m = ReportMap::parse(MAP).unwrap();
         assert_eq!(m.report_len(), 7);
-        assert!(m.decode(&[0; 6]).is_err());
-        assert!(m.decode(&[0; 9]).is_err());
+        assert!(m.mapped(&[0; 6]).is_err());
+        assert!(m.mapped(&[0; 9]).is_err());
     }
     #[test]
     fn malformed_descriptors_do_not_panic() {
@@ -636,10 +698,10 @@ mod tests {
         }
     }
     #[test]
-    fn signed_axes_and_dead_zone() {
+    fn signed_axis_normalization_without_dead_zone() {
         assert_eq!(normalize(-128, -128, 127), -32767);
         assert_eq!(normalize(127, -128, 127), 32767);
-        assert_eq!(normalize(0, -128, 127), 0);
+        assert_eq!(normalize(0, -128, 127), 128);
     }
     #[test]
     fn advertisement_filter_is_bounded() {

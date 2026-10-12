@@ -10,8 +10,6 @@ rust-version = "1.88"
 default = ["ble"]
 # Explicit opt-in: sends an A press for 100 ms every four seconds after boot.
 simulate = []
-# Dependency compatibility probe only; no BLE application is implemented yet.
-coex-check = ["ble"]
 ble = ["esp-radio/ble", "esp-radio/coex", "dep:trouble-host", "dep:bt-hci"]
 
 [dependencies]
